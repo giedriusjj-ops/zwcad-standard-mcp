@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import re
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,8 @@ class FakeCadAdapter(CadAdapter):
         self.block_definitions = [
             {"name": "A3_TITLE_BLOCK", "entity_count": 12, "is_layout": False, "is_xref": False},
         ]
+        # block name -> {nested block name: occurrences inside one instance}
+        self.nested_blocks: dict[str, dict[str, int]] = {}
         self.undo_depth = 0
 
     def _entity(self, handle: str) -> dict[str, Any]:
@@ -453,8 +456,222 @@ class FakeCadAdapter(CadAdapter):
             "results": results,
         }
 
-    def list_block_definitions(self, detail: bool) -> list[dict]:
-        return copy.deepcopy(self.block_definitions)
+    @staticmethod
+    def _name_matches(name: str, pattern: str | None) -> bool:
+        if not pattern:
+            return True
+        regex = "".join(".*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern.strip())
+        return re.fullmatch(regex, name, re.IGNORECASE | re.DOTALL) is not None
+
+    def list_block_definitions(
+        self,
+        detail: bool,
+        name_pattern: str | None = None,
+        include_anonymous: bool = False,
+        limit: int = 200,
+    ) -> dict:
+        matching = []
+        anonymous_skipped = 0
+        for block in self.block_definitions:
+            name = block["name"]
+            if not include_anonymous and name.startswith("*") and not block.get("is_layout"):
+                anonymous_skipped += 1
+                continue
+            if self._name_matches(name, name_pattern):
+                matching.append(copy.deepcopy(block))
+        return {
+            "blocks": matching[:limit],
+            "total_definitions": len(self.block_definitions),
+            "matching": len(matching),
+            "anonymous_skipped": anonymous_skipped,
+            "complete": True,
+        }
+
+    def _definition(self, name: str) -> dict[str, Any] | None:
+        for block in self.block_definitions:
+            if block["name"].lower() == name.lower():
+                return block
+        return None
+
+    def get_block_definition_info(self, name: str) -> dict | None:
+        block = self._definition(name)
+        return copy.deepcopy(block) if block else None
+
+    def rename_block(self, old_name: str, new_name: str) -> dict:
+        block = self._definition(old_name)
+        if block is None:
+            raise ValidationError(f"Block not found: {old_name}")
+        current = block["name"]
+        block["name"] = new_name
+        for entity in self.entities.values():
+            if entity.get("block_name") == current:
+                entity["block_name"] = new_name
+        self.nested_blocks = {
+            (new_name if parent == current else parent): {
+                (new_name if child == current else child): count for child, count in kids.items()
+            }
+            for parent, kids in self.nested_blocks.items()
+        }
+        return {"success": True, "old_name": current, "new_name": new_name}
+
+    def _descendants(self, name: str) -> set[str]:
+        seen: set[str] = set()
+        pending = [name]
+        while pending:
+            current = pending.pop()
+            if current.lower() in seen:
+                continue
+            seen.add(current.lower())
+            pending.extend(self.nested_blocks.get(current, {}))
+        return seen
+
+    def plan_block_replacement(
+        self,
+        old_name: str,
+        new_name: str,
+        where: str,
+        scope: str,
+        layer: str | None,
+        handles: list[str] | None,
+        inside_blocks: list[str] | None,
+    ) -> dict:
+        wanted = old_name.lower()
+        direct: dict[str, Any] = {"handles": [], "by_layer": {}, "with_attributes": 0, "skipped": []}
+        nested: dict[str, Any] = {
+            "containers": {},
+            "instances": None,
+            "complete": True,
+            "excluded": {},
+            "definitions_scanned": 0,
+            "definitions_total": 0,
+        }
+        if where in ("direct", "all"):
+            if handles:
+                candidates = []
+                for handle in handles:
+                    entity = self.entities.get(handle)
+                    if entity is None:
+                        direct["skipped"].append({"handle": handle, "reason": "not found"})
+                    elif entity.get("block_name", "").lower() != wanted:
+                        direct["skipped"].append({"handle": handle, "reason": f"not a reference to '{old_name}'"})
+                    else:
+                        candidates.append(entity)
+            else:
+                if scope not in {"model", "paper", "all_layouts"}:
+                    raise ValidationError(f"Unsupported scope: {scope}")
+                candidates = [
+                    entity
+                    for entity in self.entities.values()
+                    if entity.get("block_name", "").lower() == wanted
+                    and not (scope == "model" and entity.get("layout") != "Model")
+                    and not (scope == "paper" and entity.get("layout") == "Model")
+                    and not (layer and entity["layer"].lower() != layer.lower())
+                ]
+            for entity in candidates:
+                direct["handles"].append(entity["handle"])
+                direct["by_layer"][entity["layer"]] = direct["by_layer"].get(entity["layer"], 0) + 1
+                direct["with_attributes"] += 1 if entity.get("has_attributes") else 0
+        if where in ("nested", "all"):
+            names = list(inside_blocks) if inside_blocks else [
+                block["name"] for block in self.block_definitions if not block["name"].startswith("*")
+            ]
+            nested["definitions_total"] = nested["definitions_scanned"] = len(names)
+            forbidden = self._descendants(new_name)
+            for name in names:
+                inside = sum(c for child, c in self.nested_blocks.get(name, {}).items() if child.lower() == wanted)
+                if not inside:
+                    continue
+                if name.lower() in forbidden:
+                    nested["excluded"][name] = (
+                        f"'{new_name}' is, or contains, this block; replacing here would make it contain itself"
+                    )
+                else:
+                    nested["containers"][name] = inside
+            counted = self.count_block_references("all_layouts", None, None, False, True)
+            nested["instances"] = {
+                name: counted["counts"].get(name, 0) + counted["nested"]["counts"].get(name, 0)
+                for name in nested["containers"]
+            }
+        return {"direct": direct, "nested": nested}
+
+    def replace_block_references(
+        self,
+        old_name: str,
+        new_name: str,
+        handles: list[str],
+        containers: list[str],
+    ) -> dict:
+        result: dict[str, Any] = {"direct_replaced": 0, "nested_replaced": {}, "failed": []}
+        for handle in handles:
+            entity = self.entities.get(handle)
+            if entity is None or entity.get("block_name", "").lower() != old_name.lower():
+                result["failed"].append({"handle": handle, "error": f"no longer a reference to '{old_name}'"})
+                continue
+            entity["block_name"] = new_name
+            result["direct_replaced"] += 1
+        for container in containers:
+            kids = self.nested_blocks.get(container, {})
+            moved = 0
+            for child in [c for c in kids if c.lower() == old_name.lower()]:
+                moved += kids.pop(child)
+            if moved:
+                kids[new_name] = kids.get(new_name, 0) + moved
+            result["nested_replaced"][container] = moved
+        return result
+
+    def _top_level_block_counts(
+        self, scope: str, layer: str | None
+    ) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+        if scope not in {"model", "paper", "all_layouts"}:
+            raise ValidationError(f"Unsupported scope: {scope}")
+        counts: dict[str, int] = {}
+        layers: dict[str, dict[str, int]] = {}
+        for entity in self.entities.values():
+            if entity["entity_type"] != "block_reference":
+                continue
+            if scope == "model" and entity.get("layout") != "Model":
+                continue
+            if scope == "paper" and entity.get("layout") == "Model":
+                continue
+            if layer and entity["layer"].lower() != layer.lower():
+                continue
+            name = entity.get("block_name") or "<unknown>"
+            counts[name] = counts.get(name, 0) + 1
+            by = layers.setdefault(name, {})
+            by[entity["layer"]] = by.get(entity["layer"], 0) + 1
+        return counts, layers
+
+    def count_block_references(
+        self,
+        scope: str,
+        name_pattern: str | None,
+        layer: str | None,
+        by_layer: bool,
+        include_nested: bool,
+    ) -> dict:
+        all_counts, all_layers = self._top_level_block_counts(scope, layer)
+        counts = {n: c for n, c in all_counts.items() if self._name_matches(n, name_pattern)}
+        result: dict[str, Any] = {"counts": counts, "complete": True}
+        if by_layer:
+            result["layers"] = {n: all_layers[n] for n in counts}
+        if include_nested:
+            nested: dict[str, int] = {}
+
+            def expand(name: str, times: int, trail: frozenset[str]) -> None:
+                if name in trail:
+                    return
+                for child, per_instance in self.nested_blocks.get(name, {}).items():
+                    nested[child] = nested.get(child, 0) + times * per_instance
+                    expand(child, times * per_instance, trail | {name})
+
+            for name, found in all_counts.items():
+                expand(name, found, frozenset())
+            result["nested"] = {
+                "counts": {n: c for n, c in nested.items() if self._name_matches(n, name_pattern)},
+                "complete": True,
+                "definitions_scanned": len(self.nested_blocks),
+            }
+        return result
 
     def list_block_references(self, scope: str, block_name: str | None, has_attributes: bool | None, limit: int) -> list[dict]:
         query = EntityQuerySpec(scope=scope, entity_type="block_reference", block_name=block_name, limit=limit)

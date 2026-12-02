@@ -122,7 +122,50 @@ class CadAdapter(ABC):
     ) -> dict: ...
 
     @abstractmethod
-    def list_block_definitions(self, detail: bool) -> list[dict]: ...
+    def list_block_definitions(
+        self,
+        detail: bool,
+        name_pattern: str | None = None,
+        include_anonymous: bool = False,
+        limit: int = 200,
+    ) -> dict: ...
+
+    @abstractmethod
+    def get_block_definition_info(self, name: str) -> dict | None: ...
+
+    @abstractmethod
+    def rename_block(self, old_name: str, new_name: str) -> dict: ...
+
+    @abstractmethod
+    def plan_block_replacement(
+        self,
+        old_name: str,
+        new_name: str,
+        where: str,
+        scope: str,
+        layer: str | None,
+        handles: list[str] | None,
+        inside_blocks: list[str] | None,
+    ) -> dict: ...
+
+    @abstractmethod
+    def replace_block_references(
+        self,
+        old_name: str,
+        new_name: str,
+        handles: list[str],
+        containers: list[str],
+    ) -> dict: ...
+
+    @abstractmethod
+    def count_block_references(
+        self,
+        scope: str,
+        name_pattern: str | None,
+        layer: str | None,
+        by_layer: bool,
+        include_nested: bool,
+    ) -> dict: ...
 
     @abstractmethod
     def list_block_references(

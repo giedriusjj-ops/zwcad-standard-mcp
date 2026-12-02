@@ -16,10 +16,12 @@ Underneath, it uses ZWCAD's public ActiveX/COM API and connects to the ZWCAD ins
 | You need to read, modify or transform a group of objects in bulk | `get_selected_entities`, `get_entity_details`, `transform_entities` |
 | Repeatedly drawing simple geometry, text and common dimensions | `create_entities_batch` |
 | Switching between many layouts to plot PDFs one by one, or previewing the plot area and device capabilities first | `list_layouts`, `plot_layouts`, `preview_plot_scope`, `get_plot_capabilities`, `create_batch_job`, `scan_cad_folder` |
+| You need quantities of symbols such as luminaires, including those placed inside other blocks | `count_block_references`, `list_block_definitions`, `list_block_references` |
+| A symbol has to be renamed, or one symbol swapped for another across the drawing | `rename_block`, `replace_block_references` |
 | Title blocks in the Standard edition are attribute blocks that need bulk checking and filling in | `list_block_references`, `get_block_attributes`, `update_block_attributes` |
 | Operations are risky and you worry about accidental edits or deletions | Server-side write switch, folder allowlist, write tools default to `dry_run=true`, per-call `confirm`, double confirmation for delete, explicit `file_path` for save, undo marks |
 
-## Tool list (37)
+## Tool list (40)
 
 ### System diagnostics
 
@@ -75,10 +77,17 @@ Supports: reading plot devices, paper sizes and plot styles; previewing the plot
 ### Blocks
 
 - `list_block_definitions`
+- `count_block_references`
 - `list_block_references`
 - `get_block_attributes`
 - `update_block_attributes`
 - `insert_blocks_batch`
+- `rename_block`
+- `replace_block_references`
+
+Counting blocks: `count_block_references` returns exact quantities per block name and has no row limit. Filter with `name_pattern` (case-insensitive, `*` and `?` wildcards, for example `*LIGHT*`) or `layer`, and set `by_layer=true` for a per-layer breakdown. By default only references placed directly in the drawing are counted. `include_nested=true` also counts references inside other blocks, such as objects pasted as a block, multiplied by how often the containing block is used. On a large drawing that takes several calls: while `nested_complete` is `false`, call the tool again with the same arguments and it continues where it stopped. `list_block_definitions` skips ZWCAD's internal anonymous blocks (dimensions, hatches) unless `include_anonymous=true`.
+
+Renaming and swapping blocks: `rename_block` gives a block definition a new name, for example `392 - LIGHT` to `392 - SV`. Every reference follows, including those inside other blocks, and nothing moves or changes appearance. `replace_block_references` makes references of one block point to another existing block, keeping position, rotation, scale and layer. `where` chooses what is changed: `direct` (default) for references placed in the drawing, optionally limited by `layer`, `scope` or a list of `handles`; `nested` for references inside other block definitions, optionally limited to `inside_blocks`; `all` for both. Changing a reference inside a block definition changes every placed copy of that block, and the preview reports how many symbols that is. The tool never makes a block contain itself. Attribute values are not carried over to the new block. Both tools preview by default and change the drawing only with `dry_run=false` and `confirm=true` on a server running with `ZWCAD_MCP_ALLOW_WRITE=true`; each run is one undo step.
 
 ### File management
 
@@ -292,12 +301,16 @@ python -m zwcad_standard_mcp.server
 
 ## Known limits
 
-- The code was not connected to a real Windows ZWCAD in the environment where it was generated, so the COM methods need acceptance testing on the target ZWCAD version.
+- The read-only tools, `rename_block` and `replace_block_references` have been run against ZWCAD 2020 Professional on a drawing with about 43,000 entities and on copies made from it. Opening, saving, plotting and the other tools that change a drawing still need acceptance testing on the target ZWCAD version.
 - Objects specific to the Mechanical edition are not included.
-- Dynamic blocks, nested blocks, attributes inside external references, field objects and complex proxy objects may need dedicated adaptation later.
+- Dynamic blocks, attributes inside external references, field objects and complex proxy objects may need dedicated adaptation later. Nested blocks are counted by `count_block_references(include_nested=true)` and can be swapped by `replace_block_references(where="nested")`, but cannot be listed or read individually. A block array (MINSERT) counts as one reference.
 - `plot_layouts` relies on the current layout already having a usable plot configuration; each company's PC3, PMP and paper settings need testing on a real machine.
 - A folder-level batch job (`create_batch_job` with `files`) opens drawings and plots them in a background thread. If ZWCAD shows a modal dialog because of missing fonts, proxy objects or plot configuration, that thread is blocked; close all dialogs in ZWCAD and try again.
-- Queries currently work mainly by iterating COM collections; large drawings need further work on indexing, selection-set filtering and paging.
+- Whole-drawing reads (`audit_drawing`, `query_entities`, `list_block_references`, `count_block_references`, `get_drawing_extents`) let ZWCAD filter and count through selection sets, so they stay fast on large drawings. Reading an object still costs a few milliseconds per property over COM, so the tools work within time budgets and say when a result is incomplete: `audit_drawing` (`block_references_complete`), `count_block_references` (`complete`, `nested_complete`) and `list_block_definitions` (`complete`).
+- Block contents are remembered for up to three minutes so that a nested count can finish over several calls. The memory is dropped when another drawing becomes active, when objects are added to or removed from model space, when block definitions are added or removed, and after every change made through this server. A manual edit inside an existing block definition (BEDIT, REFEDIT) is not detected; wait three minutes or make the nested count again after such an edit.
+- `get_drawing_extents` reads ZWCAD's EXTMIN/EXTMAX. After objects are deleted these can stay larger than the real extents until the drawing is regenerated.
+- `query_entities` with `text_contains` lets ZWCAD match the text of TEXT, MTEXT and ATTDEF objects. A match that straddles the 250-character chunks of a very long MTEXT can be missed.
+- Nested counting keeps what it has read about block definitions for up to three minutes. If a block definition is edited in that time, call again later for fresh numbers.
 - An undo mark makes it easy for the user to undo, but it is not an automatic database-level transaction rollback.
 
 ## Project structure

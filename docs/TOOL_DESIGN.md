@@ -92,6 +92,26 @@ Tools:
 - update_block_attributes
 - save_document
 
+### Scenario F: quantities of symbols such as luminaires
+
+Goal: count how many of each block a drawing contains, including blocks placed inside other blocks (for example a room layout pasted as a block), without reading every reference into the conversation.
+
+Tools:
+
+- count_block_references
+- list_block_definitions
+- list_block_references
+
+### Scenario G: renaming a symbol or swapping one symbol for another
+
+Goal: give a block a new name, or make references of one block use another block, in the drawing and inside other blocks, with an exact preview of how many symbols change before anything is written.
+
+Tools:
+
+- count_block_references
+- rename_block
+- replace_block_references
+
 ## 3. Not included in the first version
 
 - Executing arbitrary CAD command strings

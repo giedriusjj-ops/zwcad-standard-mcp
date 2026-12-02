@@ -699,9 +699,257 @@ class CadService:
             ),
         }
 
-    def list_block_definitions(self, detail: bool = False) -> dict:
-        blocks = self.adapter.list_block_definitions(detail)
-        return {"success": True, "count": len(blocks), "data": blocks}
+    def list_block_definitions(
+        self,
+        detail: bool = False,
+        name_pattern: str | None = None,
+        include_anonymous: bool = False,
+        limit: int = 200,
+    ) -> dict:
+        safe_limit = min(max(1, limit), self.settings.max_query_results)
+        result = self.adapter.list_block_definitions(detail, name_pattern, include_anonymous, safe_limit)
+        blocks = result.pop("blocks")
+        return {
+            "success": True,
+            "count": len(blocks),
+            "truncated": result["matching"] > len(blocks),
+            **result,
+            "data": blocks,
+        }
+
+    def _existing_block(self, name: str, label: str) -> dict:
+        if not name or not name.strip():
+            raise ValidationError(f"{label} is required.")
+        info = self.adapter.get_block_definition_info(name.strip())
+        if info is None:
+            raise ValidationError(f"{label}: block '{name}' does not exist in the active drawing.")
+        if info["is_layout"] or info["name"].startswith("*"):
+            raise ValidationError(
+                f"{label}: '{info['name']}' is a layout or an internal block and cannot be used here."
+            )
+        if info["is_xref"]:
+            raise ValidationError(f"{label}: '{info['name']}' is an external reference.")
+        return info
+
+    def rename_block(
+        self, old_name: str, new_name: str, dry_run: bool = True, confirm: bool = False
+    ) -> dict:
+        old = self._existing_block(old_name, "old_name")
+        target = check_block_name(new_name, "new_name")
+        if target == old["name"]:
+            raise ValidationError("new_name is the same as the current name.")
+        if target.lower() != old["name"].lower() and self.adapter.get_block_definition_info(target):
+            raise ValidationError(
+                f"A block named '{target}' already exists. Use replace_block_references to "
+                "switch references over to it."
+            )
+        counted = self.adapter.count_block_references("all_layouts", old["name"], None, False, False)
+        plan = {
+            "old_name": old["name"],
+            "new_name": target,
+            "direct_references": sum(counted["counts"].values()),
+            "note": (
+                "A rename changes the block definition once. Every reference follows, including "
+                "references inside other blocks; geometry, positions and counts stay the same."
+            ),
+        }
+        if dry_run:
+            return {"success": True, "dry_run": True, "planned": plan}
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="rename_block")
+        if rejection:
+            return rejection
+        self._ensure_write()
+        self.adapter.rename_block(old["name"], target)
+        renamed = self.adapter.get_block_definition_info(target)
+        old_gone = (
+            target.lower() == old["name"].lower()
+            or self.adapter.get_block_definition_info(old["name"]) is None
+        )
+        after = self.adapter.count_block_references("all_layouts", target, None, False, False)
+        direct_after = sum(after["counts"].values())
+        verified = bool(renamed) and renamed["name"] == target and old_gone
+        return {
+            "success": verified,
+            "dry_run": False,
+            **plan,
+            "direct_references_after": direct_after,
+            "verified": verified and direct_after == plan["direct_references"],
+        }
+
+    def replace_block_references(
+        self,
+        old_name: str,
+        new_name: str,
+        where: str = "direct",
+        scope: str = "all_layouts",
+        layer: str | None = None,
+        handles: list[str] | None = None,
+        inside_blocks: list[str] | None = None,
+        dry_run: bool = True,
+        confirm: bool = False,
+    ) -> dict:
+        if where not in {"direct", "nested", "all"}:
+            raise ValidationError("where must be 'direct', 'nested' or 'all'.")
+        old = self._existing_block(old_name, "old_name")
+        new = self._existing_block(new_name, "new_name")
+        if old["name"].lower() == new["name"].lower():
+            raise ValidationError("old_name and new_name are the same block.")
+        if handles:
+            if where != "direct":
+                raise ValidationError("handles can only be used with where='direct'.")
+            self._limit(handles, "handles")
+        if inside_blocks:
+            if where == "direct":
+                raise ValidationError("inside_blocks needs where='nested' or where='all'.")
+            self._limit(inside_blocks, "inside_blocks")
+            inside_blocks = [
+                self._existing_block(name, f"inside_blocks[{index}]")["name"]
+                for index, name in enumerate(inside_blocks)
+            ]
+
+        plan = self.adapter.plan_block_replacement(
+            old["name"], new["name"], where, scope, layer, handles or None, inside_blocks or None
+        )
+        direct, nested = plan["direct"], plan["nested"]
+        summary: dict[str, Any] = {"old_name": old["name"], "new_name": new["name"], "where": where}
+        warnings: list[str] = []
+        if where in ("direct", "all"):
+            summary["direct"] = {
+                "count": len(direct["handles"]),
+                "by_layer": dict(sorted(direct["by_layer"].items(), key=lambda pair: -pair[1])),
+                "with_attributes": direct["with_attributes"],
+                "sample_handles": direct["handles"][:20],
+                "skipped": direct["skipped"],
+            }
+            if direct["with_attributes"]:
+                warnings.append(
+                    f"{direct['with_attributes']} references have attributes; attribute values are "
+                    "not carried over to the new block."
+                )
+        if where in ("nested", "all"):
+            instances = nested.get("instances")
+            rows = []
+            for name, inside in nested["containers"].items():
+                row: dict[str, Any] = {"block_name": name, "references_inside": inside}
+                if instances is not None:
+                    row["placed_instances"] = instances.get(name, 0)
+                    row["symbols_affected"] = inside * instances.get(name, 0)
+                rows.append(row)
+            rows.sort(key=lambda row: (-row.get("symbols_affected", row["references_inside"]), row["block_name"].lower()))
+            summary["nested"] = {
+                "complete": bool(nested["complete"]),
+                "blocks_to_change": len(rows),
+                "references_to_change": sum(row["references_inside"] for row in rows),
+                "symbols_affected": (
+                    sum(row["symbols_affected"] for row in rows) if instances is not None else None
+                ),
+                "containers": rows[: self.settings.max_query_results],
+                "excluded": nested["excluded"],
+                "definitions_scanned": nested["definitions_scanned"],
+                "definitions_total": nested["definitions_total"],
+            }
+            summary["nested_complete"] = bool(nested["complete"])
+            if not nested["complete"]:
+                warnings.append(
+                    "The search inside block definitions ran out of time. Run this preview again "
+                    "with the same arguments until nested_complete is true."
+                )
+            elif rows:
+                warnings.append(
+                    "Changing a reference inside a block changes every placed copy of that block."
+                )
+        if warnings:
+            summary["warnings"] = warnings
+
+        if dry_run:
+            return {"success": True, "dry_run": True, **summary}
+        if where in ("nested", "all") and not nested["complete"]:
+            return {
+                "success": False,
+                "dry_run": False,
+                "message": (
+                    "Nothing was changed: the search inside block definitions is not finished. "
+                    "Run the preview (dry_run=true) again until nested_complete is true, then execute."
+                ),
+                **summary,
+            }
+        self._require_write_enabled()
+        rejection = require_permission(
+            PermissionLevel.MODIFY, confirm=confirm, operation="replace_block_references"
+        )
+        if rejection:
+            return rejection
+        self._ensure_write()
+        result = self.adapter.replace_block_references(
+            old["name"],
+            new["name"],
+            direct["handles"] if where in ("direct", "all") else [],
+            list(nested["containers"]) if where in ("nested", "all") else [],
+        )
+        return {
+            "success": not result["failed"],
+            "dry_run": False,
+            **summary,
+            "result": {
+                "direct_replaced": result["direct_replaced"],
+                "nested_replaced": result["nested_replaced"],
+                "nested_references_replaced": sum(result["nested_replaced"].values()),
+                "failed": result["failed"],
+            },
+        }
+
+    def count_block_references(
+        self,
+        scope: str = "all_layouts",
+        name_pattern: str | None = None,
+        layer: str | None = None,
+        by_layer: bool = False,
+        include_nested: bool = False,
+        limit: int = 100,
+    ) -> dict:
+        safe_limit = min(max(1, limit), self.settings.max_query_results)
+        result = self.adapter.count_block_references(scope, name_pattern, layer, by_layer, include_nested)
+        counts: dict[str, int] = result["counts"]
+        layers: dict[str, dict[str, int]] = result.get("layers", {})
+        nested = result.get("nested")
+        nested_counts: dict[str, int] = nested["counts"] if nested else {}
+
+        rows = []
+        for name in set(counts) | set(nested_counts):
+            row: dict[str, Any] = {"block_name": name, "count": counts.get(name, 0)}
+            if nested is not None:
+                row["nested_count"] = nested_counts.get(name, 0)
+                row["total_count"] = row["count"] + row["nested_count"]
+            if by_layer:
+                row["layers"] = dict(sorted(layers.get(name, {}).items(), key=lambda pair: -pair[1]))
+            rows.append(row)
+        rows.sort(key=lambda row: (-row.get("total_count", row["count"]), row["block_name"].lower()))
+
+        response: dict[str, Any] = {
+            "success": True,
+            "complete": bool(result["complete"]),
+            "total_references": sum(counts.values()),
+            "distinct_blocks": len(rows),
+            "truncated": len(rows) > safe_limit,
+            "data": rows[:safe_limit],
+        }
+        if nested is not None:
+            response["nested_complete"] = bool(nested["complete"])
+            response["total_nested_references"] = sum(nested_counts.values())
+            response["definitions_scanned"] = nested.get("definitions_scanned", 0)
+            if not nested["complete"]:
+                response["note"] = (
+                    "Nested counting ran out of time, so nested_count values may be too low. "
+                    "Call the tool again with the same arguments within a few minutes: it "
+                    "continues from the block definitions already read."
+                )
+        if not result["complete"]:
+            response["note"] = (
+                "Counting stopped at the time limit, so counts are too low. "
+                "Narrow the request with name_pattern, layer or scope."
+            )
+        return response
 
     def list_block_references(
         self,

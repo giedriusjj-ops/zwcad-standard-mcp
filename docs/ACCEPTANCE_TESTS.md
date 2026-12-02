@@ -71,6 +71,13 @@ Every result should return a handle that can be queried again.
 7. A TAG that does not exist appears in `unmatched_tags`.
 8. Modify several title blocks in one batch.
 9. Constant attributes, attributes inside XREFs and nested blocks are not modified by mistake.
+10. `count_block_references` matches a manual count (for example ZWCAD's BCOUNT) for references placed directly in the drawing.
+11. `count_block_references(include_nested=true)`: for a block that is known to sit inside another block, `nested_count` equals the occurrences per container multiplied by the number of containers.
+12. On a large drawing a nested count returns `nested_complete=false` first and completes when the same call is repeated.
+13. `rename_block`: the preview changes nothing; after execution the old name is gone and the new name has the same direct and nested counts.
+14. `replace_block_references` with `where="direct"` and a `layer`: only references on that layer change; position, rotation and layer stay the same; counts move from the old block to the new one by exactly the previewed number.
+15. `replace_block_references` with `where="nested"`: `symbols_affected` in the preview equals the change in `nested_count` after execution.
+16. Both tools refuse to run without `confirm=true`, and without `ZWCAD_MCP_ALLOW_WRITE=true`. One undo in ZWCAD reverts one run.
 
 ## G. Large-drawing performance
 

@@ -64,7 +64,59 @@ After reading the attributes, preview the update with `update_block_attributes`:
 
 Once the user confirms it is correct, execute it by setting `dry_run` to `false` and adding `"confirm": true` (the server must be running with `ZWCAD_MCP_ALLOW_WRITE=true`), then call `get_block_attributes` to verify.
 
-## 4. Plotting many layouts
+## 4. Counting luminaires
+
+User:
+
+> How many luminaires of each type are in this drawing? Count the ones inside other blocks too.
+
+Call `count_block_references` with:
+
+```json
+{
+  "name_pattern": "*LIGHT*",
+  "by_layer": true,
+  "include_nested": true
+}
+```
+
+Each row gives `count` (placed directly in the drawing), `nested_count` (inside other blocks) and `total_count`. If the result says `nested_complete` is `false`, repeat the same call until it is `true` before reporting totals. If the block names are unknown, call `count_block_references` without `name_pattern` first to see the most used blocks.
+
+## 5. Renaming or swapping a luminaire block
+
+User:
+
+> Rename the block 392 - LIGHT to 392 - SV.
+
+Call `rename_block` with:
+
+```json
+{
+  "old_name": "392 - LIGHT",
+  "new_name": "392 - SV",
+  "dry_run": true
+}
+```
+
+User:
+
+> On layer LIGHT, replace every 392 - LIGHT with spot light symbol.
+
+Call `replace_block_references` with:
+
+```json
+{
+  "old_name": "392 - LIGHT",
+  "new_name": "spot light symbol",
+  "where": "direct",
+  "layer": "LIGHT",
+  "dry_run": true
+}
+```
+
+Show the user the previewed counts. Use `"where": "nested"` (optionally with `inside_blocks`) for luminaires inside other blocks; if `nested_complete` is `false`, repeat the preview until it is `true`. Once the user confirms, repeat the call with `dry_run` set to `false` and `"confirm": true`, then call `count_block_references` to verify.
+
+## 6. Plotting many layouts
 
 Call `plot_layouts` with:
 
