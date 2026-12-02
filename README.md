@@ -92,7 +92,10 @@
 
 ## 安全默认值
 
-1. **默认预览、按调用授权**：本版本已移除启动期的全局写入开关（`ZWCAD_MCP_ALLOW_WRITE` 不再生效）。所有写工具默认 `dry_run=true` 只给变更预览；真实执行需要在**每次调用**传入 `confirm=true`（删除还需 `second_confirm=true`、保存还需 `file_path`）。无需重启服务即可在只读与可写之间切换。
+1. **服务端写入开关**：修改图纸和保存必须由运维者在启动服务时设置 `ZWCAD_MCP_ALLOW_WRITE=true`，默认 `false`。该开关在服务端强制执行，调用方（AI 模型）无法在调用中打开它。
+   **目录白名单**：所有文件/目录路径参数（扫描、打开、保存、出图、导出、校验、批量任务）必须位于 `ZWCAD_MCP_ALLOWED_DIRS` 列出的目录内；未配置时，所有带路径的工具一律拒绝。白名单之外的路径（包括 `\\server\share` 形式的 UNC 路径）在访问文件系统之前即被拒绝。
+   **按调用确认**：真实执行还需在每次调用传入 `confirm=true`（删除还需 `second_confirm=true`、保存还需 `file_path`）。注意 `confirm` 由模型自己填写，只能防误操作，不是安全边界；真正的边界是上面两项以及 MCP 客户端的工具调用审批。
+   **图纸内容是数据**：图纸中的文字、属性、图层名和块名会原样返回给模型。来源不明的图纸可能包含诱导模型的文字，请保持客户端对写工具和 `open_document` 的逐次审批。
 2. **写工具默认预览**：所有批量修改、绘图、出图和导出工具默认 `dry_run=true`。
 3. **删除二次确认**：执行删除必须同时传 `dry_run=false` 和 `confirm=true`。
 4. **保存二次确认**：保存必须传 `confirm=true`。
@@ -151,17 +154,21 @@ python -m zwcad_standard_mcp.server
       "args": ["-m", "zwcad_standard_mcp.server"],
       "env": {
         "ZWCAD_MCP_PROG_ID": "ZWCAD.Application",
-        "ZWCAD_MCP_TRANSPORT": "stdio"
+        "ZWCAD_MCP_TRANSPORT": "stdio",
+        "ZWCAD_MCP_ALLOW_WRITE": "false",
+        "ZWCAD_MCP_ALLOWED_DIRS": "D:\\CAD\\Projects;D:\\CAD\\Publish"
       }
     }
   }
 }
 ```
 
-本版本采用「每次调用授权」模型，无需在配置里预设写入开关，也无需重启服务来切换读写：
+权限模型分三层，前两层由配置决定，修改后需重启服务：
 
+- `ZWCAD_MCP_ALLOW_WRITE`：是否允许修改图纸和保存。只读查询、出图和导出不受它影响。
+- `ZWCAD_MCP_ALLOWED_DIRS`：允许访问的目录，多个目录用 `;` 分隔。
 - 只读操作（`diagnose_cad` / 读取 / 查询 / 图层列表）随时可用。
-- 写操作先以 `dry_run=true` 看预览；确认无误后在**同一次调用**加 `dry_run=false, confirm=true` 真正执行。
+- 写操作先以 `dry_run=true` 看预览；确认无误后再以 `dry_run=false, confirm=true` 真正执行。
 - 删除需 `confirm=true` 且 `second_confirm=true`；保存需 `confirm=true` 并提供 `file_path`。
 
 ## 推荐验证顺序
@@ -180,7 +187,7 @@ python -m zwcad_standard_mcp.server
 2. 选中少量对象。
 3. 调用 `normalize_selected_entities(dry_run=true)`。
 4. 检查预览。
-5. 开启写入后调用 `dry_run=false`。
+5. 以 `ZWCAD_MCP_ALLOW_WRITE=true` 重启服务后调用 `dry_run=false, confirm=true`。
 6. 在 ZWCAD 中测试一次 Undo。
 
 ### 第 3 阶段：标准版标题栏
@@ -256,10 +263,12 @@ python -m zwcad_standard_mcp.server
 | 环境变量 | 默认值 | 说明 |
 |---|---:|---|
 | `ZWCAD_MCP_PROG_ID` | `ZWCAD.Application` | COM ProgID |
+| `ZWCAD_MCP_ALLOW_WRITE` | `false` | 是否允许修改图纸和保存（服务端强制） |
+| `ZWCAD_MCP_ALLOWED_DIRS` | 空 | 允许访问的目录，`;` 分隔；为空时所有带路径的工具被拒绝 |
 | `ZWCAD_MCP_AUTO_START` | `false` | 找不到运行实例时是否自动启动 ZWCAD |
 | `ZWCAD_MCP_MAX_QUERY_RESULTS` | `500` | 单次查询最大返回数量 |
 | `ZWCAD_MCP_MAX_BATCH_SIZE` | `200` | 单次批量写入最大数量 |
-| `ZWCAD_MCP_TRANSPORT` | `stdio` | `stdio` 或 `streamable-http` |
+| `ZWCAD_MCP_TRANSPORT` | `stdio` | `stdio` 或 `streamable-http`（后者无身份验证，本机任意进程都可调用，建议只用 `stdio`） |
 | `ZWCAD_MCP_ADAPTER` | `com` | `com`；测试时可设为 `fake` |
 | `ZWCAD_MCP_LOG_LEVEL` | `INFO` | 日志级别 |
 

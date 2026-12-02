@@ -24,6 +24,7 @@ from zwcad_standard_mcp.models import (
     PlotScopeRequest,
     TransformRequest,
 )
+from zwcad_standard_mcp.paths import PathPolicy, check_block_name, safe_extension
 from zwcad_standard_mcp.permissions.policy import PermissionLevel
 from zwcad_standard_mcp.permissions_bridge import require_permission
 
@@ -34,6 +35,8 @@ from zwcad_standard_mcp.permissions_bridge import require_permission
 _BATCH_JOBS: dict[str, dict[str, Any]] = {}
 _BATCH_JOB_LOCK = threading.Lock()
 _BATCH_JOB_SEQ = itertools.count(1)
+_BATCH_OPERATIONS = frozenset({"plot_pdf"})
+_PLOT_OVERRIDE_POLICIES = frozenset({"temporary", "persistent"})
 
 
 def _utc_now() -> str:
@@ -142,6 +145,7 @@ class CadService:
     def __init__(self, adapter: CadAdapter, settings: Settings) -> None:
         self.adapter = adapter
         self.settings = settings
+        self.paths = PathPolicy(settings.allowed_dirs)
 
     def _limit(self, items: list[Any], label: str) -> None:
         if len(items) > self.settings.max_batch_size:
@@ -149,8 +153,17 @@ class CadService:
                 f"{label} contains {len(items)} items; maximum is {self.settings.max_batch_size}."
             )
 
+    def _require_write_enabled(self) -> None:
+        # Server-side switch set by the operator. Unlike the per-call confirm
+        # flags, the calling model cannot turn this on.
+        if not self.settings.allow_write:
+            raise WriteDisabledError(
+                "Write operations are disabled. Set ZWCAD_MCP_ALLOW_WRITE=true in the "
+                "server environment and restart the server to enable them."
+            )
+
     def _ensure_write(self) -> None:
-        # Per-call confirmation is enforced by require_permission() before this
+        # The write switch and per-call confirmation are checked before this
         # method runs. Here we only guard against read-only documents.
         document = self.adapter.get_current_document()
         if document.get("readonly"):
@@ -169,7 +182,9 @@ class CadService:
     def diagnose_cad(self) -> dict:
         result = self.adapter.diagnose()
         result["server_policy"] = {
-            "permission_model": "per-call confirm (v2)",
+            "permission_model": "server write switch + folder allowlist + per-call confirm",
+            "allow_write": self.settings.allow_write,
+            "allowed_dirs": self.paths.roots,
             "write_requires_confirm": True,
             "delete_requires_second_confirm": True,
             "save_requires_path_and_confirm": True,
@@ -193,7 +208,8 @@ class CadService:
         return {"success": True, "data": self.adapter.activate_document(name)}
 
     def scan_cad_folder(self, path: str, recursive: bool = False) -> dict:
-        return {"success": True, "data": self.adapter.scan_cad_folder(path, recursive)}
+        root = self.paths.check(path, "path")
+        return {"success": True, "data": self.adapter.scan_cad_folder(str(root), recursive)}
 
     def open_document(
         self,
@@ -202,7 +218,7 @@ class CadService:
         dry_run: bool = True,
         confirm: bool = False,
     ) -> dict:
-        target = Path(path).expanduser()
+        target = self.paths.check_cad_file(path, "path")
         if dry_run:
             return {
                 "success": True,
@@ -210,8 +226,12 @@ class CadService:
                 "path": str(target),
                 "read_only": read_only,
             }
-        # Opening is a read-only filesystem/CAD operation; no permission gate.
-        return {"success": True, "dry_run": False, "data": self.adapter.open_document(path, read_only)}
+        # Opening does not modify a drawing, but ZWCAD may auto-load scripts that
+        # sit next to it, so it is limited to allowed folders and confirmed.
+        rejection = require_permission(PermissionLevel.OPEN, confirm=confirm, operation="open_document")
+        if rejection:
+            return rejection
+        return {"success": True, "dry_run": False, "data": self.adapter.open_document(str(target), read_only)}
 
     def close_document(
         self,
@@ -227,8 +247,10 @@ class CadService:
                 "name": name,
                 "save_changes": save_changes,
             }
+        if save_changes:
+            self._require_write_enabled()
         # Closing may discard unsaved changes, so treat as MODIFY.
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="close_document")
         if rejection:
             return rejection
         return {"success": True, "dry_run": False, "data": self.adapter.close_document(name, save_changes)}
@@ -248,6 +270,23 @@ class CadService:
         if files is not None and len(files) != total:
             total = len(files)
 
+        if files:
+            if operation not in _BATCH_OPERATIONS:
+                raise ValidationError(
+                    f"Unsupported batch operation: {operation}. "
+                    f"Supported: {', '.join(sorted(_BATCH_OPERATIONS))}"
+                )
+            self._limit(files, "files")
+            files = [
+                str(self.paths.check_cad_file(item, f"files[{index}]"))
+                for index, item in enumerate(files)
+            ]
+            if not output_dir:
+                raise ValidationError("output_dir is required when files are provided.")
+            output_dir = str(self.paths.check(output_dir, "output_dir"))
+            config = dict(config or {})
+            config["extension"] = safe_extension(config.get("extension", "pdf"), "config.extension")
+
         if dry_run:
             return {
                 "success": True,
@@ -260,7 +299,7 @@ class CadService:
 
         # A batch job that actually executes operations is a mutating workflow.
         if files:
-            rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+            rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="create_batch_job")
             if rejection:
                 return rejection
 
@@ -326,17 +365,17 @@ class CadService:
         return {"success": True, "data": self.adapter.get_drawing_extents()}
 
     def save_document(self, file_path: str | None, confirm: bool) -> dict:
-        rejection = require_permission(PermissionLevel.SAVE, confirm=confirm, file_path=file_path)
+        self._require_write_enabled()
+        target = self.paths.check_cad_file(file_path, "file_path") if file_path else None
+        rejection = require_permission(
+            PermissionLevel.SAVE, confirm=confirm, file_path=file_path, operation="save_document"
+        )
         if rejection:
             return rejection
         self._ensure_write()
-        if not confirm:
-            raise ValidationError("Saving requires confirm=true after the user has reviewed the target path.")
-        if file_path:
-            target = Path(file_path).expanduser()
-            if target.exists() and not target.is_file():
-                raise ValidationError(f"Save target is not a file: {target}")
-        result = self.adapter.save_document(file_path)
+        if target is not None and target.exists() and not target.is_file():
+            raise ValidationError(f"Save target is not a file: {target}")
+        result = self.adapter.save_document(str(target) if target is not None else None)
         return {"success": True, "data": result}
 
     def audit_drawing(self, sample_limit: int = 30) -> dict:
@@ -372,7 +411,8 @@ class CadService:
             )
         if dry_run:
             return {"success": True, "dry_run": True, "planned": plan}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="ensure_layers")
         if rejection:
             return rejection
         self._ensure_write()
@@ -444,7 +484,8 @@ class CadService:
             plan.append({"success": True, "handle": item["handle"], "changes": changes})
         if dry_run:
             return {"success": True, "dry_run": True, "planned": plan}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="update_entity_properties")
         if rejection:
             return rejection
         self._ensure_write()
@@ -480,7 +521,8 @@ class CadService:
                 "target_properties": properties,
                 "entities": selected,
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="normalize_selected_entities")
         if rejection:
             return rejection
         self._ensure_write()
@@ -501,7 +543,8 @@ class CadService:
                 "params": request.params,
                 "entities": self.adapter.get_entity_details(request.handles),
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="transform_entities")
         if rejection:
             return rejection
         self._ensure_write()
@@ -513,17 +556,21 @@ class CadService:
         current = self.adapter.get_entity_details(handles)
         if dry_run:
             return {"success": True, "dry_run": True, "entities_to_delete": current}
-        rejection = require_permission(PermissionLevel.DELETE, confirm=confirm, second_confirm=second_confirm)
+        self._require_write_enabled()
+        rejection = require_permission(
+            PermissionLevel.DELETE, confirm=confirm, second_confirm=second_confirm, operation="delete_entities"
+        )
         if rejection:
             return rejection
         self._ensure_write()
-        if not confirm:
-            raise ValidationError("Deleting entities requires confirm=true after previewing the handles.")
         results = self.adapter.delete_entities(handles)
         return {"success": True, "dry_run": False, **self._summary(results)}
 
     def create_entities(self, entities: list[EntityCreateSpec], dry_run: bool = True, confirm: bool = False) -> dict:
         self._limit(entities, "entities")
+        for index, item in enumerate(entities):
+            if item.entity_type == "block" and "name" in item.params:
+                check_block_name(item.params["name"], f"entities[{index}].params.name")
         if dry_run:
             return {
                 "success": True,
@@ -531,7 +578,8 @@ class CadService:
                 "entity_count": len(entities),
                 "planned": [item.model_dump() for item in entities],
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="create_entities")
         if rejection:
             return rejection
         self._ensure_write()
@@ -566,6 +614,12 @@ class CadService:
         confirm: bool = False,
     ) -> dict:
         self._limit(layout_names, "layout_names")
+        output = self.paths.check(output_dir, "output_dir")
+        extension = safe_extension(extension)
+        if override_policy not in _PLOT_OVERRIDE_POLICIES:
+            raise ValidationError(
+                f"override_policy must be one of: {', '.join(sorted(_PLOT_OVERRIDE_POLICIES))}"
+            )
         available = {item["name"] for item in self.adapter.list_layouts()}
         missing = [name for name in layout_names if name not in available]
         if missing:
@@ -576,21 +630,24 @@ class CadService:
             planned = [
                 {
                     "layout": name,
-                    "file_path": str(Path(output_dir) / f"{stem}-{name}.{extension.lstrip('.')}"),
+                    "file_path": str(output / f"{stem}-{name}.{extension}"),
                     "scope_type": scope_type,
                 }
                 for name in layout_names
             ]
             return {"success": True, "dry_run": True, "planned": planned}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        if override_policy != "temporary":
+            # Keeping the changed plot settings modifies the drawing.
+            self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="plot_layouts")
         if rejection:
             return rejection
         self._ensure_write()
         results = self.adapter.plot_layouts(
             layout_names,
-            output_dir,
+            str(output),
             plot_configuration,
-            extension.lstrip("."),
+            extension,
             scope_type=scope_type,
             window_lower_left=window_lower_left,
             window_upper_right=window_upper_right,
@@ -603,18 +660,20 @@ class CadService:
         return {"success": True, "dry_run": False, **self._summary(results)}
 
     def export_drawing(self, base_file_path: str, extension: str, dry_run: bool = True, confirm: bool = False) -> dict:
+        base = str(self.paths.check(base_file_path, "base_file_path"))
+        extension = safe_extension(extension)
         if dry_run:
             return {
                 "success": True,
                 "dry_run": True,
-                "base_file_path": base_file_path,
+                "base_file_path": base,
                 "extension": extension.upper(),
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="export_drawing")
         if rejection:
             return rejection
         self._ensure_write()
-        return {"success": True, "dry_run": False, "data": self.adapter.export_drawing(base_file_path, extension)}
+        return {"success": True, "dry_run": False, "data": self.adapter.export_drawing(base, extension)}
 
     def verify_export_files(
         self,
@@ -625,10 +684,15 @@ class CadService:
     ) -> dict:
         if not file_paths:
             raise ValidationError("file_paths cannot be empty.")
+        self._limit(file_paths, "file_paths")
+        checked = [
+            str(self.paths.check(item, f"file_paths[{index}]"))
+            for index, item in enumerate(file_paths)
+        ]
         return {
             "success": True,
             "data": self.adapter.verify_export_files(
-                file_paths,
+                checked,
                 layout_names=layout_names,
                 min_size_bytes=min_size_bytes,
                 expected_plot_range=expected_plot_range,
@@ -694,7 +758,8 @@ class CadService:
             )
         if dry_run:
             return {"success": True, "dry_run": True, "planned": plan}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="update_block_attributes")
         if rejection:
             return rejection
         self._ensure_write()
@@ -709,9 +774,11 @@ class CadService:
             for field in ("name", "insertion_point"):
                 if field not in item:
                     raise ValidationError(f"blocks[{index}] is missing '{field}'.")
+            check_block_name(item["name"], f"blocks[{index}].name")
         if dry_run:
             return {"success": True, "dry_run": True, "planned": blocks}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="insert_blocks")
         if rejection:
             return rejection
         self._ensure_write()

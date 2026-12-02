@@ -3,6 +3,7 @@ from .policy import PermissionLevel
 class PermissionManager:
     def require_confirmation(self, level: PermissionLevel):
         return level in [
+            PermissionLevel.OPEN,
             PermissionLevel.MODIFY,
             PermissionLevel.DELETE,
             PermissionLevel.SAVE,

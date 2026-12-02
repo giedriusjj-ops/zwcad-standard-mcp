@@ -16,6 +16,9 @@
 4. `save_document` 缺少 `confirm=true` 时拒绝。
 5. 只读文档允许扫描但禁止修改。
 6. 超过批量上限时返回 `BATCH_LIMIT_EXCEEDED`。
+7. 未配置 `ZWCAD_MCP_ALLOWED_DIRS` 时，所有带路径的工具返回 `PATH_NOT_ALLOWED`。
+8. 白名单之外的路径（含 UNC 路径、`..` 跳出、指向外部的符号链接）返回 `PATH_NOT_ALLOWED`。
+9. `open_document` 缺少 `confirm=true` 时拒绝。
 
 ## C. 图层与对象
 

@@ -8,7 +8,7 @@ if errorlevel 1 (
   exit /b 1
 )
 .venv\Scripts\python.exe -m pip install --upgrade pip
-.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\python.exe -m pip install -e . -c requirements.lock
 if errorlevel 1 exit /b 1
 echo.
 echo Installation complete.

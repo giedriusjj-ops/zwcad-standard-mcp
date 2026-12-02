@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from zwcad_standard_mcp.adapters.fake import FakeCadAdapter
 from zwcad_standard_mcp.config import Settings
-from zwcad_standard_mcp.errors import ValidationError, WriteDisabledError
+from zwcad_standard_mcp.errors import WriteDisabledError
 from zwcad_standard_mcp.models import BlockAttributePatch, EntityCreateSpec, EntityPropertyPatch, LayerSpec
 from zwcad_standard_mcp.services import CadService
 
 
-def build_service(*, allow_write: bool = False) -> tuple[CadService, FakeCadAdapter]:
+def build_service(
+    *, allow_write: bool = False, allowed_dirs: tuple[str, ...] = ()
+) -> tuple[CadService, FakeCadAdapter]:
     adapter = FakeCadAdapter()
-    settings = Settings(adapter="fake", allow_write=allow_write, max_batch_size=20)
+    settings = Settings(
+        adapter="fake", allow_write=allow_write, allowed_dirs=allowed_dirs, max_batch_size=20
+    )
     return CadService(adapter, settings), adapter
 
 
@@ -20,6 +26,7 @@ def test_diagnose_exposes_server_policy() -> None:
     result = service.diagnose_cad()
     assert result["success"] is True
     assert result["server_policy"]["allow_write"] is False
+    assert result["server_policy"]["allowed_dirs"] == []
     assert result["server_policy"]["adapter"] == "fake"
 
 
@@ -38,10 +45,30 @@ def test_write_is_blocked_by_default() -> None:
         service.update_entity_properties(patch, dry_run=False)
 
 
+def test_confirm_cannot_override_the_write_switch() -> None:
+    service, adapter = build_service(allow_write=False)
+    patch = EntityPropertyPatch(handles=["10"], layer="OUTLINE")
+    with pytest.raises(WriteDisabledError):
+        service.update_entity_properties(patch, dry_run=False, confirm=True)
+    with pytest.raises(WriteDisabledError):
+        service.delete_entities(["10"], dry_run=False, confirm=True, second_confirm=True)
+    assert adapter.entities["10"]["layer"] != "OUTLINE"
+    assert "10" in adapter.entities
+
+
+def test_write_still_needs_confirm_when_enabled() -> None:
+    service, adapter = build_service(allow_write=True)
+    patch = EntityPropertyPatch(handles=["10"], layer="OUTLINE")
+    result = service.update_entity_properties(patch, dry_run=False)
+    assert result["allowed"] is False
+    assert result["requires_confirmation"] is True
+    assert adapter.entities["10"]["layer"] != "OUTLINE"
+
+
 def test_update_entity_properties_when_enabled() -> None:
     service, adapter = build_service(allow_write=True)
     patch = EntityPropertyPatch(handles=["10"], layer="OUTLINE", color=256)
-    result = service.update_entity_properties(patch, dry_run=False)
+    result = service.update_entity_properties(patch, dry_run=False, confirm=True)
     assert result["failure_count"] == 0
     assert adapter.entities["10"]["layer"] == "OUTLINE"
     assert adapter.entities["10"]["color"] == 256
@@ -53,6 +80,7 @@ def test_create_entities_batch() -> None:
     result = service.create_entities(
         [EntityCreateSpec(entity_type="circle", layer="OUTLINE", params={"center": [0, 0, 0], "radius": 5})],
         dry_run=False,
+        confirm=True,
     )
     assert result["success_count"] == 1
     assert len(adapter.entities) == before + 1
@@ -65,21 +93,28 @@ def test_title_block_attribute_preview_and_apply() -> None:
     assert preview["planned"][0]["changes"]
     assert adapter.entities["12"]["attributes"][0]["text"] == "Alice"
 
-    applied = service.update_block_attributes(updates, dry_run=False)
+    applied = service.update_block_attributes(updates, dry_run=False, confirm=True)
     assert applied["failure_count"] == 0
     values = {item["tag"]: item["text"] for item in adapter.entities["12"]["attributes"]}
     assert values == {"DESIGNER": "张三", "DATE": "2026-07-21"}
 
 
-def test_delete_requires_confirmation() -> None:
+def test_delete_requires_both_confirmations() -> None:
     service, adapter = build_service(allow_write=True)
-    with pytest.raises(ValidationError):
-        service.delete_entities(["10"], dry_run=False, confirm=False)
+    result = service.delete_entities(["10"], dry_run=False, confirm=False)
+    assert result["allowed"] is False
+    result = service.delete_entities(["10"], dry_run=False, confirm=True, second_confirm=False)
+    assert result["requires_second_confirmation"] is True
     assert "10" in adapter.entities
 
+    result = service.delete_entities(["10"], dry_run=False, confirm=True, second_confirm=True)
+    assert result["success_count"] == 1
+    assert "10" not in adapter.entities
 
-def test_plot_layouts_preview() -> None:
-    service, _ = build_service()
-    result = service.plot_layouts(["Layout1"], "C:/output", None, "pdf", dry_run=True)
+
+def test_plot_layouts_preview(tmp_path: Path) -> None:
+    service, _ = build_service(allowed_dirs=(str(tmp_path),))
+    result = service.plot_layouts(["Layout1"], str(tmp_path / "out"), None, "pdf", dry_run=True)
     assert result["planned"][0]["layout"] == "Layout1"
     assert result["planned"][0]["file_path"].endswith("sample-Layout1.pdf")
+    assert not (tmp_path / "out").exists()

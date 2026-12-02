@@ -5,7 +5,9 @@
       "args": ["-m", "zwcad_standard_mcp.server"],
       "env": {
         "ZWCAD_MCP_PROG_ID": "ZWCAD.Application",
-        "ZWCAD_MCP_TRANSPORT": "stdio"
+        "ZWCAD_MCP_TRANSPORT": "stdio",
+        "ZWCAD_MCP_ALLOW_WRITE": "false",
+        "ZWCAD_MCP_ALLOWED_DIRS": "D:\\CAD\\Projects;D:\\CAD\\Publish"
       }
     }
   }

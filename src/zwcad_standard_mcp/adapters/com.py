@@ -1134,6 +1134,7 @@ class ComCadAdapter(CadAdapter):
             return self._merge_bounds(bounds)
         return {"min": [0.0, 0.0, 0.0], "max": [0.0, 0.0, 0.0]}
 
+    def activate_layout(self, name: str) -> dict:
         doc = self._doc()
         try:
             layout = doc.Layouts.Item(name)
