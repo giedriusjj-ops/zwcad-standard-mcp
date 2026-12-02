@@ -1,24 +1,24 @@
-# Agent 使用示例
+# Agent usage examples
 
-## 1. 图纸快速检查
+## 1. Quick drawing check
 
-用户：
+User:
 
-> 帮我看一下当前图纸有多少图层、主要有哪些对象、有哪些带属性的块，但不要修改。
+> Take a look at the current drawing and tell me how many layers it has, what the main objects are, and which blocks have attributes. Do not modify anything.
 
-推荐调用：
+Recommended calls:
 
 1. diagnose_cad
 2. audit_drawing
 3. list_block_references(scope="all_layouts", has_attributes=true)
 
-## 2. 归一化选择对象
+## 2. Normalizing selected objects
 
-用户先在 CAD 中选中对象，然后说：
+The user first selects objects in CAD, then says:
 
-> 把这些对象放到 OUTLINE 层，并统一为 ByLayer，先给我预览。
+> Put these objects on the OUTLINE layer and set them all to ByLayer. Show me a preview first.
 
-调用：
+Call `normalize_selected_entities` with:
 
 ```json
 {
@@ -29,11 +29,11 @@
 }
 ```
 
-用户确认后，将 `dry_run` 改为 `false`。
+After the user confirms, set `dry_run` to `false` and add `"confirm": true`. The server must be running with `ZWCAD_MCP_ALLOW_WRITE=true`.
 
-## 3. 批量更新标题栏属性
+## 3. Updating title block attributes in bulk
 
-先查询：
+First query with `list_block_references`:
 
 ```json
 {
@@ -44,7 +44,7 @@
 }
 ```
 
-读取属性后，预览更新：
+After reading the attributes, preview the update with `update_block_attributes`:
 
 ```json
 {
@@ -52,8 +52,8 @@
     {
       "handle": "3AF",
       "attributes": {
-        "DESIGNER": "张三",
-        "CHECKER": "李四",
+        "DESIGNER": "Jane Smith",
+        "CHECKER": "John Brown",
         "DATE": "2026-07-21"
       }
     }
@@ -62,9 +62,11 @@
 }
 ```
 
-确认无误后执行，再调用 `get_block_attributes` 验证。
+Once the user confirms it is correct, execute it by setting `dry_run` to `false` and adding `"confirm": true` (the server must be running with `ZWCAD_MCP_ALLOW_WRITE=true`), then call `get_block_attributes` to verify.
 
-## 4. 多布局出图
+## 4. Plotting many layouts
+
+Call `plot_layouts` with:
 
 ```json
 {
@@ -75,3 +77,5 @@
   "dry_run": true
 }
 ```
+
+`output_dir` must be inside a folder listed in `ZWCAD_MCP_ALLOWED_DIRS`.

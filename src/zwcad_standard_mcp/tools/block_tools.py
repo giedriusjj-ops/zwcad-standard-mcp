@@ -11,7 +11,7 @@ from .common import invoke
 def register_block_tools(mcp: Any, service: CadService) -> None:
     @mcp.tool()
     def list_block_definitions(detail: bool = False) -> dict:
-        """列出块定义，识别标准件、图框、标题栏和外部参照。"""
+        """List block definitions; use it to identify standard parts, drawing frames, title blocks and external references (xrefs)."""
         return invoke(service.list_block_definitions, detail)
 
     @mcp.tool()
@@ -21,7 +21,7 @@ def register_block_tools(mcp: Any, service: CadService) -> None:
         has_attributes: bool | None = None,
         limit: int = 200,
     ) -> dict:
-        """查询模型空间或布局中的实际块引用，可按块名和是否含属性过滤。"""
+        """Query the actual block references in model space or layouts, optionally filtered by block name and by whether they have attributes."""
         return invoke(
             service.list_block_references,
             scope,
@@ -32,7 +32,7 @@ def register_block_tools(mcp: Any, service: CadService) -> None:
 
     @mcp.tool()
     def get_block_attributes(handles: list[str]) -> dict:
-        """按块引用句柄批量读取属性 TAG 和文本，适合标准版标题栏检查。"""
+        """Read attribute TAGs and text for a batch of block references by handle; suited to checking title blocks in the ZWCAD Standard edition."""
         return invoke(service.get_block_attributes, handles)
 
     @mcp.tool()
@@ -41,7 +41,7 @@ def register_block_tools(mcp: Any, service: CadService) -> None:
         dry_run: bool = True,
         confirm: bool = False,
     ) -> dict:
-        """按块引用句柄批量修改属性 TAG；dry_run=true 仅预览并报告不存在的 TAG，dry_run=false 且 confirm=true 才执行并回读验证。"""
+        """Change attribute values by TAG for a batch of block references by handle; dry_run=true only previews and reports TAGs that do not exist, and changes are applied and read back for verification only with dry_run=false and confirm=true."""
         return invoke(service.update_block_attributes, updates, dry_run, confirm)
 
     @mcp.tool()
@@ -50,5 +50,5 @@ def register_block_tools(mcp: Any, service: CadService) -> None:
         dry_run: bool = True,
         confirm: bool = False,
     ) -> dict:
-        """批量插入已有块定义，并可同步填写属性；dry_run=true 仅预览，dry_run=false 且 confirm=true 才执行。"""
+        """Insert existing block definitions in bulk, optionally filling in their attributes; dry_run=true only previews, and blocks are inserted only with dry_run=false and confirm=true."""
         return invoke(service.insert_blocks, blocks, dry_run, confirm)

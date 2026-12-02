@@ -1,41 +1,41 @@
-# 实机验收用例
+# Acceptance test cases on a real machine
 
-## A. 环境与连接
+## A. Environment and connection
 
-1. ZWCAD 未启动：`diagnose_cad` 返回 `CAD_CONNECTION_ERROR`。
-2. ZWCAD 已启动但未打开 DWG：返回 `NO_ACTIVE_DOCUMENT`。
-3. 使用不同版本 ProgID：通过环境变量切换并连接。
-4. CAD 关闭重开：下一次调用能重新连接。
-5. 多文档打开：`list_documents` 与 `activate_document` 正确。
+1. ZWCAD not started: `diagnose_cad` returns `CAD_CONNECTION_ERROR`.
+2. ZWCAD started but no DWG open: returns `NO_ACTIVE_DOCUMENT`.
+3. A version with a different ProgID: switch through the environment variable and connect.
+4. CAD closed and reopened: the next call reconnects.
+5. Several documents open: `list_documents` and `activate_document` are correct.
 
-## B. 安全策略
+## B. Safety policy
 
-1. 默认 `ALLOW_WRITE=false` 时，所有写工具拒绝执行。
-2. 所有写工具默认 `dry_run=true`。
-3. `delete_entities` 缺少 `confirm=true` 时拒绝。
-4. `save_document` 缺少 `confirm=true` 时拒绝。
-5. 只读文档允许扫描但禁止修改。
-6. 超过批量上限时返回 `BATCH_LIMIT_EXCEEDED`。
-7. 未配置 `ZWCAD_MCP_ALLOWED_DIRS` 时，所有带路径的工具返回 `PATH_NOT_ALLOWED`。
-8. 白名单之外的路径（含 UNC 路径、`..` 跳出、指向外部的符号链接）返回 `PATH_NOT_ALLOWED`。
-9. `open_document` 缺少 `confirm=true` 时拒绝。
+1. With the default `ZWCAD_MCP_ALLOW_WRITE=false`, every tool that modifies or saves a drawing refuses to execute.
+2. Every write tool that has a `dry_run` parameter defaults to `dry_run=true`. (`save_document` has none; it is gated by `confirm` and `file_path`.)
+3. `delete_entities` is refused without both `confirm=true` and `second_confirm=true`.
+4. `save_document` is refused without `confirm=true`.
+5. A read-only document can be read and queried but not modified.
+6. Exceeding the batch limit returns `BATCH_LIMIT_EXCEEDED`.
+7. When `ZWCAD_MCP_ALLOWED_DIRS` is not configured, every tool that takes a path returns `PATH_NOT_ALLOWED`.
+8. A path outside the allowlist (including UNC paths, `..` escapes, and symbolic links pointing outside) returns `PATH_NOT_ALLOWED`.
+9. `open_document` is refused without `confirm=true`.
 
-## C. 图层与对象
+## C. Layers and objects
 
-1. 列出图层及颜色、线型、锁定和冻结状态。
-2. 创建新图层。
-3. 更新已有图层。
-4. 读取用户预选对象。
-5. 按类型和图层查询对象。
-6. 批量读取句柄详情。
-7. 批量改图层、颜色 ByLayer、线型 ByLayer。
-8. 移动、复制、旋转、缩放和镜像。
-9. 批量修改后一次 Undo 能撤回。
-10. 删除对象先预览再确认。
+1. List layers with their color, linetype, locked and frozen state.
+2. Create a new layer.
+3. Update an existing layer.
+4. Read the objects the user preselected.
+5. Query objects by type and layer.
+6. Read details for a batch of handles.
+7. Change the layer, and set color and linetype to ByLayer, in bulk.
+8. Move, copy, rotate, scale and mirror.
+9. After a bulk modification, a single Undo reverts it.
+10. Deleting objects previews first, then confirms.
 
-## D. 绘图
+## D. Drawing
 
-逐一验证：
+Verify each one:
 
 - line
 - circle
@@ -49,42 +49,42 @@
 - dimension_radial
 - dimension_diametric
 
-每个结果都应返回可再次查询的句柄。
+Every result should return a handle that can be queried again.
 
-## E. 布局与出图
+## E. Layouts and plotting
 
-1. 列出 Model 和所有 Paper Layout。
-2. 正确激活指定布局。
-3. 使用企业 PC3 配置输出单个 PDF。
-4. 批量输出多个布局，文件命名正确。
-5. 某个布局出图失败时，其他布局继续并返回逐项结果。
-6. 批量完成后恢复原活动布局。
+1. List Model and all paper layouts.
+2. Activate the specified layout correctly.
+3. Plot a single PDF using the company's PC3 configuration.
+4. Plot several layouts in one batch, with correct file names.
+5. When one layout fails to plot, the other layouts continue and a per-item result is returned.
+6. After the batch finishes, the originally active layout is restored.
 
-## F. 图块和标题栏
+## F. Blocks and title blocks
 
-1. 列出块定义。
-2. 跨布局查找带属性的块引用。
-3. 正确返回 EffectiveName（动态块需专项验证）。
-4. 读取属性 TAG 和文本。
-5. dry_run 预览新旧值。
-6. 修改存在的 TAG 并重新读取验证。
-7. 不存在的 TAG 出现在 `unmatched_tags`。
-8. 多个标题栏块批量修改。
-9. 常量属性、XREF 内属性和嵌套块不误改。
+1. List block definitions.
+2. Find block references with attributes across layouts.
+3. Return EffectiveName correctly (dynamic blocks need dedicated verification).
+4. Read attribute TAGs and text.
+5. The dry_run preview shows old and new values.
+6. Modify an existing TAG, then read it again to verify.
+7. A TAG that does not exist appears in `unmatched_tags`.
+8. Modify several title blocks in one batch.
+9. Constant attributes, attributes inside XREFs and nested blocks are not modified by mistake.
 
-## G. 大图纸性能
+## G. Large-drawing performance
 
-至少选取：
+Choose at least:
 
-- 1,000 实体图纸
-- 10,000 实体图纸
-- 100,000 实体图纸
+- a drawing with 1,000 entities
+- a drawing with 10,000 entities
+- a drawing with 100,000 entities
 
-记录：
+Record:
 
-- audit_drawing 耗时
-- query_entities 耗时
-- 批量读取 200 个句柄耗时
-- COM 内存和稳定性
+- time taken by audit_drawing
+- time taken by query_entities
+- time taken to read 200 handles in one batch
+- COM memory use and stability
 
-根据结果决定是否增加 SelectionSet 过滤、分页游标和缓存。
+Use the results to decide whether to add SelectionSet filtering, paging cursors and caching.

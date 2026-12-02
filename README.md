@@ -1,45 +1,45 @@
 # ZWCAD Standard MCP
 
-面向 **中望 CAD 标准版** 的本地 MCP Server。它不是为了把所有 COM 方法机械地暴露给大模型，而是围绕 CAD 用户常见痛点，提供一组中等粒度、可批量、可预览、可验证的工具。
+A local MCP server for **ZWCAD Standard**. It does not mechanically expose every COM method to a large language model. Instead it provides a set of medium-grained, batch-capable, previewable and verifiable tools built around the common pain points of CAD users.
 
-底层使用 ZWCAD 对外公开的 ActiveX/COM API，通过 `pywin32` 连接本机正在运行的 ZWCAD；MCP 层使用官方 Python SDK。
+Underneath, it uses ZWCAD's public ActiveX/COM API and connects to the ZWCAD instance running on the local machine through `pywin32`. The MCP layer uses the official Python SDK.
 
-> 本项目不包含中望机械版的图框、机械标题栏、BOM、球标、机械标准环境等专有能力。
+> This project does not include the proprietary capabilities of ZWCAD Mechanical, such as its drawing frames, mechanical title blocks, BOM, balloons or mechanical standards environment.
 
-## 解决的用户问题
+## User problems it solves
 
-| 用户痛点 | 对应能力 |
+| User pain point | Capability |
 |---|---|
-| AI 连不上 CAD、版本和当前图纸不明确 | `diagnose_cad`、`get_cad_app_info`、`get_current_document` |
-| 收到陌生 DWG，不知道图层、对象和块的整体情况 | `audit_drawing`、`list_layers`、`query_entities`、`list_block_references` |
-| 外部导入图纸全部在 0 层，颜色和线型不随层 | `normalize_selected_entities`、`ensure_layers`、`update_entity_properties` |
-| 需要批量读取、修改或变换一组对象 | `get_selected_entities`、`get_entity_details`、`transform_entities` |
-| 重复绘制简单几何、文字和常用标注 | `create_entities_batch` |
-| 多个布局逐个切换和出 PDF，或先预览打印范围与设备能力 | `list_layouts`、`plot_layouts`、`preview_plot_scope`、`get_plot_capabilities`、`create_batch_job`、`scan_cad_folder` |
-| 标准版标题栏是属性块，需要批量检查和填写 | `list_block_references`、`get_block_attributes`、`update_block_attributes` |
-| 操作风险高，担心误改或误删 | 写工具默认 `dry_run=true`、每次调用授权（`confirm`）、删除/保存二次确认、Undo Mark |
+| The AI cannot connect to CAD, or the version and current drawing are unclear | `diagnose_cad`, `get_cad_app_info`, `get_current_document` |
+| You receive an unfamiliar DWG and do not know its layers, objects and blocks | `audit_drawing`, `list_layers`, `query_entities`, `list_block_references` |
+| An imported drawing has everything on layer 0, with colors and linetypes not ByLayer | `normalize_selected_entities`, `ensure_layers`, `update_entity_properties` |
+| You need to read, modify or transform a group of objects in bulk | `get_selected_entities`, `get_entity_details`, `transform_entities` |
+| Repeatedly drawing simple geometry, text and common dimensions | `create_entities_batch` |
+| Switching between many layouts to plot PDFs one by one, or previewing the plot area and device capabilities first | `list_layouts`, `plot_layouts`, `preview_plot_scope`, `get_plot_capabilities`, `create_batch_job`, `scan_cad_folder` |
+| Title blocks in the Standard edition are attribute blocks that need bulk checking and filling in | `list_block_references`, `get_block_attributes`, `update_block_attributes` |
+| Operations are risky and you worry about accidental edits or deletions | Server-side write switch, folder allowlist, write tools default to `dry_run=true`, per-call `confirm`, double confirmation for delete, explicit `file_path` for save, undo marks |
 
-## 工具清单（37 个）
+## Tool list (37)
 
-### 系统诊断
+### System diagnostics
 
 - `diagnose_cad`
 - `get_cad_app_info`
 - `audit_drawing`
 
-### 文档
+### Documents
 
 - `get_current_document`
 - `list_documents`
 - `activate_document`
 - `save_document`
 
-### 图层
+### Layers
 
 - `list_layers`
 - `ensure_layers`
 
-### 对象读取与修改
+### Reading and modifying objects
 
 - `get_selected_entities`
 - `query_entities`
@@ -49,15 +49,15 @@
 - `transform_entities`
 - `delete_entities`
 
-> `get_selected_entities` 同时返回选中句柄列表、合并包围盒、所在空间（model/paper）以及是否为空选择。
+> `get_selected_entities` also returns the list of selected handles, the merged bounding box, the space the objects are in (model/paper) and whether the selection is empty.
 
-### 基础绘图
+### Basic drawing
 
 - `create_entities_batch`
 
-支持：直线、圆、圆弧、轻量多段线、单行文字、多行文字、图块、对齐/旋转/半径/直径标注。
+Supports: lines, circles, arcs, lightweight polylines, single-line text, multiline text, block references, and aligned/rotated/radial/diametric dimensions.
 
-### 布局、出图与范围
+### Layouts, plotting and extents
 
 - `list_layouts`
 - `activate_layout`
@@ -70,9 +70,9 @@
 - `export_drawing`
 - `verify_export_files`
 
-支持：读取打印设备/纸张/样式、预览打印区域、按显示/图形范围/窗口/布局等多种范围出图、校验产物完整性与范围合理性。
+Supports: reading plot devices, paper sizes and plot styles; previewing the plot area; plotting by display, drawing extents, window, layout and other areas; and verifying that the output files are complete and the plot range is plausible.
 
-### 图块
+### Blocks
 
 - `list_block_definitions`
 - `list_block_references`
@@ -80,7 +80,7 @@
 - `update_block_attributes`
 - `insert_blocks_batch`
 
-### 文件管理
+### File management
 
 - `scan_cad_folder`
 - `open_document`
@@ -88,63 +88,65 @@
 - `create_batch_job`
 - `get_batch_job_status`
 
-> 文件夹级批量出图：先用 `scan_cad_folder` 列出目标目录的全部 CAD 文件，再 `create_batch_job(operation="plot_pdf", files=[...], output_dir=..., config={"plot_configuration": "DWG to PDF.pc5", "extension": "pdf"})` 在后台线程逐个只读打开、出 PDF、关闭；`get_batch_job_status` 轮询进度。批量任务在独立 COM 适配器实例中运行，不与交互会话争用主线程。
+> Folder-level batch plotting: first use `scan_cad_folder` to list all CAD files in the target folder, then call `create_batch_job(total=N, operation="plot_pdf", files=[...], output_dir=..., config={"plot_configuration": "DWG to PDF.pc5", "extension": "pdf"}, dry_run=false, confirm=true)`, where `total` is the number of files. A background thread opens each file read-only, plots it to PDF and closes it; poll progress with `get_batch_job_status`. The batch job runs in a separate COM adapter instance, so it does not compete with the interactive session for the main thread.
 
-## 安全默认值
+## Safety defaults
 
-1. **服务端写入开关**：修改图纸和保存必须由运维者在启动服务时设置 `ZWCAD_MCP_ALLOW_WRITE=true`，默认 `false`。该开关在服务端强制执行，调用方（AI 模型）无法在调用中打开它。
-   **目录白名单**：所有文件/目录路径参数（扫描、打开、保存、出图、导出、校验、批量任务）必须位于 `ZWCAD_MCP_ALLOWED_DIRS` 列出的目录内；未配置时，所有带路径的工具一律拒绝。白名单之外的路径（包括 `\\server\share` 形式的 UNC 路径）在访问文件系统之前即被拒绝。
-   **按调用确认**：真实执行还需在每次调用传入 `confirm=true`（删除还需 `second_confirm=true`、保存还需 `file_path`）。注意 `confirm` 由模型自己填写，只能防误操作，不是安全边界；真正的边界是上面两项以及 MCP 客户端的工具调用审批。
-   **图纸内容是数据**：图纸中的文字、属性、图层名和块名会原样返回给模型。来源不明的图纸可能包含诱导模型的文字，请保持客户端对写工具和 `open_document` 的逐次审批。
-2. **写工具默认预览**：所有批量修改、绘图、出图和导出工具默认 `dry_run=true`。
-3. **删除二次确认**：执行删除必须同时传 `dry_run=false` 和 `confirm=true`。
-4. **保存二次确认**：保存必须传 `confirm=true`。
-5. **批量限制**：默认每次最多处理 200 个写入对象、查询最多返回 500 个对象。
-6. **撤销分组**：批量 CAD 修改会尽量放入一次 Undo Mark 中，便于用户在 ZWCAD 内撤销。
+1. **Server-side write switch.** Modifying a drawing and saving require the operator to start the server with `ZWCAD_MCP_ALLOW_WRITE=true`; the default is `false`. The switch is enforced on the server, and the caller (the AI model) cannot turn it on from within a call.
+2. **Folder allowlist.** Every file or folder path argument (scan, open, save, plot, export, verify, batch job) must be inside a folder listed in `ZWCAD_MCP_ALLOWED_DIRS`. When it is not configured, every tool that takes a path is refused. Paths outside the allowlist, including UNC paths of the form `\\server\share`, are refused before the filesystem is accessed.
+3. **Per-call confirmation.** Real execution also needs `confirm=true` on each call (delete also needs `second_confirm=true`, and save also needs `file_path`). Note that the model fills in `confirm` itself, so it only guards against accidents and is not a security boundary. The real boundaries are the two items above and your MCP client's approval of tool calls.
+4. **Drawing content is data.** Text, attributes, layer names and block names in a drawing are returned to the model as they are. A drawing from an unknown source may contain text meant to steer the model, so keep per-call approval on in your client for write tools and `open_document`.
+5. **Write tools preview by default.** All bulk modification, drawing, plotting and export tools default to `dry_run=true`.
+6. **Double confirmation for delete.** Deleting requires `dry_run=false`, `confirm=true` and `second_confirm=true`.
+7. **Confirmation for save.** Saving requires `confirm=true` and a `file_path` inside an allowed folder.
+8. **Batch limits.** By default at most 200 objects are written per call and at most 500 objects are returned per query.
+9. **Undo grouping.** Bulk CAD modifications are placed in a single undo mark where possible, so the user can undo them inside ZWCAD.
 
-## 环境要求
+## Requirements
 
 - Windows 10/11
-- 已安装中望 CAD 标准版，并开放 ActiveX/COM 自动化接口
-- 启动 ZWCAD 并打开至少一个 DWG
+- ZWCAD Standard installed, with the ActiveX/COM automation interface available
+- ZWCAD started with at least one DWG open
 - Python 3.10+
 
-默认 COM ProgID：
+Default COM ProgID:
 
 ```text
 ZWCAD.Application
 ```
 
-某些版本或安装环境如使用不同 ProgID，可通过 `ZWCAD_MCP_PROG_ID` 修改。
+Some versions or installations use a different ProgID; change it with `ZWCAD_MCP_PROG_ID`.
 
-## 安装
+## Installation
 
-### 一键安装
+### One-click install
 
-双击：
+Double-click:
 
 ```text
 install.bat
 ```
 
-安装完成后，先启动 ZWCAD 并打开 DWG，再运行：
+When installation finishes, start ZWCAD and open a DWG, then run:
 
 ```text
 start.bat
 ```
 
-### 命令行安装
+### Command-line install
 
 ```powershell
 py -3.11 -m venv .venv
 .venv\Scripts\activate
-pip install -e .
+pip install -e . -c requirements.lock
 python -m zwcad_standard_mcp.server
 ```
 
-## MCP 客户端配置
+`requirements.lock` pins the exact dependency versions the project was last tested with.
 
-复制 `mcp-config.example.json` 并修改本机绝对路径：
+## MCP client configuration
+
+Copy `mcp-config.example.json` and change the absolute paths for your machine:
 
 ```json
 {
@@ -163,17 +165,17 @@ python -m zwcad_standard_mcp.server
 }
 ```
 
-权限模型分三层，前两层由配置决定，修改后需重启服务：
+The permission model has three layers. The first two are set by configuration and need a server restart to change:
 
-- `ZWCAD_MCP_ALLOW_WRITE`：是否允许修改图纸和保存。只读查询、出图和导出不受它影响。
-- `ZWCAD_MCP_ALLOWED_DIRS`：允许访问的目录，多个目录用 `;` 分隔。
-- 只读操作（`diagnose_cad` / 读取 / 查询 / 图层列表）随时可用。
-- 写操作先以 `dry_run=true` 看预览；确认无误后再以 `dry_run=false, confirm=true` 真正执行。
-- 删除需 `confirm=true` 且 `second_confirm=true`；保存需 `confirm=true` 并提供 `file_path`。
+- `ZWCAD_MCP_ALLOW_WRITE`: whether modifying drawings and saving are allowed. Read-only queries, plotting and export work without it, with two exceptions that do need it: `plot_layouts` with `override_policy="persistent"` (which keeps the changed plot settings in the drawing) and `close_document` with `save_changes=true`.
+- `ZWCAD_MCP_ALLOWED_DIRS`: the folders that may be accessed; separate several folders with `;`.
+- Read-only operations (`diagnose_cad`, reading, querying, listing layers) are always available.
+- For a write operation, first look at the preview with `dry_run=true`; once it is correct, run it for real with `dry_run=false, confirm=true`.
+- Delete needs `confirm=true` and `second_confirm=true`; save needs `confirm=true` and a `file_path`.
 
-## 推荐验证顺序
+## Recommended verification order
 
-### 第 1 阶段：只读连通
+### Stage 1: read-only connectivity
 
 1. `diagnose_cad`
 2. `get_current_document`
@@ -181,33 +183,33 @@ python -m zwcad_standard_mcp.server
 4. `list_layers`
 5. `get_selected_entities`
 
-### 第 2 阶段：低风险修改
+### Stage 2: low-risk modification
 
-1. 在 ZWCAD 中复制一份测试图纸。
-2. 选中少量对象。
-3. 调用 `normalize_selected_entities(dry_run=true)`。
-4. 检查预览。
-5. 以 `ZWCAD_MCP_ALLOW_WRITE=true` 重启服务后调用 `dry_run=false, confirm=true`。
-6. 在 ZWCAD 中测试一次 Undo。
+1. In ZWCAD, make a copy of a drawing to test on.
+2. Select a few objects.
+3. Call `normalize_selected_entities(dry_run=true)`.
+4. Check the preview.
+5. Restart the server with `ZWCAD_MCP_ALLOW_WRITE=true`, then call `normalize_selected_entities` again with `dry_run=false, confirm=true`.
+6. Test one Undo in ZWCAD.
 
-### 第 3 阶段：标准版标题栏
+### Stage 3: Standard-edition title block
 
-1. `list_block_references(has_attributes=true)` 找到标题栏块。
-2. `get_block_attributes` 读取属性 TAG。
-3. `update_block_attributes(dry_run=true)` 预览。
-4. 用户确认后用 `dry_run=false` 执行。
-5. 再次读取属性验证。
+1. Find the title block with `list_block_references(has_attributes=true)`.
+2. Read the attribute TAGs with `get_block_attributes`.
+3. Preview with `update_block_attributes(dry_run=true)`.
+4. After the user confirms, execute with `dry_run=false, confirm=true`.
+5. Read the attributes again to verify.
 
-### 第 4 阶段：文件夹级批量出图
+### Stage 4: folder-level batch plotting
 
-1. `scan_cad_folder(path="目标目录")` 列出全部 DWG/DXF/DWT。
-2. `create_batch_job(operation="plot_pdf", files=[...], output_dir=".../Publish", config={"plot_configuration": "DWG to PDF.pc5", "extension": "pdf"}, confirm=true)` 创建并执行批量任务。
-3. `get_batch_job_status(job_id=...)` 轮询进度。
-4. `verify_export_files(file_paths=[...])` 校验产物。
+1. `scan_cad_folder(path="target folder")` lists all DWG/DXF/DWT files.
+2. `create_batch_job(total=N, operation="plot_pdf", files=[...], output_dir=".../Publish", config={"plot_configuration": "DWG to PDF.pc5", "extension": "pdf"}, dry_run=false, confirm=true)` creates and runs the batch job.
+3. `get_batch_job_status(job_id=...)` polls progress.
+4. `verify_export_files(file_paths=[...])` verifies the output.
 
-## 示例
+## Examples
 
-### 归一化当前选中对象
+### Normalize the currently selected objects
 
 ```json
 {
@@ -218,7 +220,7 @@ python -m zwcad_standard_mcp.server
 }
 ```
 
-### 批量绘制矩形和孔
+### Draw a rectangle and a hole in one batch
 
 ```json
 {
@@ -241,7 +243,7 @@ python -m zwcad_standard_mcp.server
 }
 ```
 
-### 更新标准版标题栏属性块
+### Update a Standard-edition title block attribute block
 
 ```json
 {
@@ -249,7 +251,7 @@ python -m zwcad_standard_mcp.server
     {
       "handle": "3AF",
       "attributes": {
-        "DESIGNER": "张三",
+        "DESIGNER": "Jane Smith",
         "DATE": "2026-07-21"
       }
     }
@@ -258,52 +260,53 @@ python -m zwcad_standard_mcp.server
 }
 ```
 
-## 配置项
+## Configuration
 
-| 环境变量 | 默认值 | 说明 |
+| Environment variable | Default | Description |
 |---|---:|---|
 | `ZWCAD_MCP_PROG_ID` | `ZWCAD.Application` | COM ProgID |
-| `ZWCAD_MCP_ALLOW_WRITE` | `false` | 是否允许修改图纸和保存（服务端强制） |
-| `ZWCAD_MCP_ALLOWED_DIRS` | 空 | 允许访问的目录，`;` 分隔；为空时所有带路径的工具被拒绝 |
-| `ZWCAD_MCP_AUTO_START` | `false` | 找不到运行实例时是否自动启动 ZWCAD |
-| `ZWCAD_MCP_MAX_QUERY_RESULTS` | `500` | 单次查询最大返回数量 |
-| `ZWCAD_MCP_MAX_BATCH_SIZE` | `200` | 单次批量写入最大数量 |
-| `ZWCAD_MCP_TRANSPORT` | `stdio` | `stdio` 或 `streamable-http`（后者无身份验证，本机任意进程都可调用，建议只用 `stdio`） |
-| `ZWCAD_MCP_ADAPTER` | `com` | `com`；测试时可设为 `fake` |
-| `ZWCAD_MCP_LOG_LEVEL` | `INFO` | 日志级别 |
+| `ZWCAD_MCP_ALLOW_WRITE` | `false` | Whether modifying drawings and saving are allowed (enforced on the server) |
+| `ZWCAD_MCP_ALLOWED_DIRS` | empty | Folders that may be accessed, separated by `;`; when empty, every tool that takes a path is refused |
+| `ZWCAD_MCP_AUTO_START` | `false` | Whether to start ZWCAD automatically when no running instance is found |
+| `ZWCAD_MCP_MAX_QUERY_RESULTS` | `500` | Maximum number of results returned by one query |
+| `ZWCAD_MCP_MAX_BATCH_SIZE` | `200` | Maximum number of items in one bulk write |
+| `ZWCAD_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http` (the latter has no authentication, so any process on the machine can call it; using only `stdio` is recommended) |
+| `ZWCAD_MCP_ADAPTER` | `com` | `com`; can be set to `fake` for testing |
+| `ZWCAD_MCP_LOG_LEVEL` | `INFO` | Log level |
 
-## 测试
+## Testing
 
-代码仓库包含不依赖 Windows/ZWCAD 的 Fake Adapter：
+The repository includes a fake adapter that does not depend on Windows or ZWCAD:
 
 ```powershell
 pip install -e ".[dev]"
 pytest
 ```
 
-本地查看 MCP 工具 Schema 时可使用：
+To look at the MCP tool schemas locally:
 
 ```powershell
 set ZWCAD_MCP_ADAPTER=fake
 python -m zwcad_standard_mcp.server
 ```
 
-## 已知边界
+## Known limits
 
-- 未在当前生成环境中连接真实 Windows ZWCAD，因此 COM 方法需要在目标 ZWCAD 版本上进行实机验收。
-- 不包含机械版专用对象。
-- 动态块、嵌套块、外部参照内属性、字段对象、复杂代理对象可能需要后续专项适配。
-- `plot_layouts` 依赖当前布局已有可用打印配置；不同企业 PC3、PMP 和纸张配置需实机验证。
-- 文件夹级批量任务（`create_batch_job` 传入 `files`）在后台线程中打开图纸并出图；若 ZWCAD 因缺少字体、代理对象或打印配置弹出模态对话框，会阻塞该后台线程，需先在 ZWCAD 中关闭所有弹窗再重试。
-- 当前查询以 COM 集合遍历为主，大图纸需要进一步增加索引、选择集过滤和分页。
-- Undo Mark 便于用户撤销，但不是数据库级自动事务回滚。
+- The code was not connected to a real Windows ZWCAD in the environment where it was generated, so the COM methods need acceptance testing on the target ZWCAD version.
+- Objects specific to the Mechanical edition are not included.
+- Dynamic blocks, nested blocks, attributes inside external references, field objects and complex proxy objects may need dedicated adaptation later.
+- `plot_layouts` relies on the current layout already having a usable plot configuration; each company's PC3, PMP and paper settings need testing on a real machine.
+- A folder-level batch job (`create_batch_job` with `files`) opens drawings and plots them in a background thread. If ZWCAD shows a modal dialog because of missing fonts, proxy objects or plot configuration, that thread is blocked; close all dialogs in ZWCAD and try again.
+- Queries currently work mainly by iterating COM collections; large drawings need further work on indexing, selection-set filtering and paging.
+- An undo mark makes it easy for the user to undo, but it is not an automatic database-level transaction rollback.
 
-## 项目结构
+## Project structure
 
 ```text
 zwcad-standard-mcp/
 ├── README.md
 ├── pyproject.toml
+├── requirements.lock
 ├── install.bat
 ├── start.bat
 ├── mcp-config.example.json
@@ -315,11 +318,12 @@ zwcad-standard-mcp/
 │   ├── tools/
 │   ├── config.py
 │   ├── models.py
+│   ├── paths.py
 │   └── server.py
 └── tests/
 ```
 
-## 参考
+## References
 
 - ZWCAD Application Development Support: https://www.zwsoft.com/support/zwcad-devdoc
 - Official MCP Python SDK: https://github.com/modelcontextprotocol/python-sdk
