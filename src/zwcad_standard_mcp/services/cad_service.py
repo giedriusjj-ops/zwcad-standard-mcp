@@ -28,6 +28,8 @@ from zwcad_standard_mcp.paths import PathPolicy, check_block_name, safe_extensio
 from zwcad_standard_mcp.permissions.policy import PermissionLevel
 from zwcad_standard_mcp.permissions_bridge import require_permission
 
+from .lighting_service import collect_placements
+
 
 # In-memory batch job registry. Jobs are transient; they live only as long as the
 # MCP server process. For long-running folder workflows the skill calls
@@ -907,8 +909,16 @@ class CadService:
         by_layer: bool = False,
         include_nested: bool = False,
         limit: int = 100,
+        exclude_layers: list[str] | None = None,
     ) -> dict:
         safe_limit = min(max(1, limit), self.settings.max_query_results)
+        exclude_layers = [item for item in (exclude_layers or []) if item and item.strip()]
+        if exclude_layers or (include_nested and (layer or by_layer)):
+            # Layer questions about nested symbols need each symbol's own position
+            # in the nesting, not just a multiplication of counts.
+            return self._count_block_placements(
+                scope, name_pattern, layer, by_layer, include_nested, safe_limit, exclude_layers
+            )
         result = self.adapter.count_block_references(scope, name_pattern, layer, by_layer, include_nested)
         counts: dict[str, int] = result["counts"]
         layers: dict[str, dict[str, int]] = result.get("layers", {})
@@ -951,14 +961,118 @@ class CadService:
             )
         return response
 
+    def _count_block_placements(
+        self,
+        scope: str,
+        name_pattern: str | None,
+        layer: str | None,
+        by_layer: bool,
+        include_nested: bool,
+        safe_limit: int,
+        exclude_layers: list[str],
+    ) -> dict:
+        patterns = [name_pattern] if name_pattern and name_pattern.strip() else []
+        collected = collect_placements(self.adapter, scope, patterns, layer, exclude_layers)
+        rows_by_name: dict[str, dict[str, Any]] = {}
+        for placement in collected["placements"]:
+            if placement.depth and not include_nested:
+                continue
+            row = rows_by_name.setdefault(
+                placement.block_name,
+                {"block_name": placement.block_name, "count": 0, "nested_count": 0, "in_xref_count": 0, "layers": {}},
+            )
+            row["nested_count" if placement.depth else "count"] += 1
+            if placement.in_xref:
+                row["in_xref_count"] += 1
+            row["layers"][placement.effective_layer] = row["layers"].get(placement.effective_layer, 0) + 1
+
+        rows = []
+        for row in rows_by_name.values():
+            shaped: dict[str, Any] = {"block_name": row["block_name"], "count": row["count"]}
+            if include_nested:
+                shaped["nested_count"] = row["nested_count"]
+                shaped["total_count"] = row["count"] + row["nested_count"]
+            if row["in_xref_count"]:
+                shaped["in_xref_count"] = row["in_xref_count"]
+            if by_layer:
+                shaped["layers"] = dict(sorted(row["layers"].items(), key=lambda pair: (-pair[1], pair[0])))
+            rows.append(shaped)
+        rows.sort(key=lambda row: (-row.get("total_count", row["count"]), row["block_name"].lower()))
+
+        complete = bool(collected["complete"])
+        response: dict[str, Any] = {
+            "success": True,
+            "complete": complete,
+            "total_references": sum(row["count"] for row in rows),
+            "distinct_blocks": len(rows),
+            "truncated": len(rows) > safe_limit,
+            "data": rows[:safe_limit],
+            "excluded_references": collected["excluded"],
+            "definitions_scanned": collected["definitions_scanned"],
+        }
+        if include_nested:
+            response["nested_complete"] = complete
+            response["total_nested_references"] = sum(row["nested_count"] for row in rows)
+        if collected["not_expanded"]:
+            response["not_expanded"] = collected["not_expanded"][:safe_limit]
+        if not complete:
+            response["note"] = (
+                "The drawing has not been read to the end yet, so no counts are shown. "
+                "Call the tool again with the same arguments within a few minutes: it "
+                "continues from what was already read."
+            )
+        return response
+
+    def _list_block_placements(self, scope: str, block_name: str | None, safe_limit: int) -> dict:
+        patterns = [block_name] if block_name and block_name.strip() else []
+        collected = collect_placements(self.adapter, scope, patterns)
+        placements = sorted(collected["placements"], key=lambda item: (item.block_name.lower(), item.depth, item.key))
+        data = [
+            {
+                "handle": placement.handles[-1],
+                "block_name": placement.block_name,
+                "layer": placement.layer,
+                "effective_layer": placement.effective_layer,
+                "layout": placement.layout,
+                "position": list(placement.position),
+                "rotation": placement.rotation,
+                "mirrored": placement.mirrored,
+                "nested": placement.depth > 0,
+                "containers": list(placement.containers),
+                "path": placement.key,
+                "in_xref": placement.in_xref,
+            }
+            for placement in placements[:safe_limit]
+        ]
+        response: dict[str, Any] = {
+            "success": True,
+            "complete": bool(collected["complete"]),
+            "count": len(placements),
+            "truncated": len(placements) > safe_limit,
+            "data": data,
+        }
+        if collected["not_expanded"]:
+            response["not_expanded"] = collected["not_expanded"][:safe_limit]
+        if not collected["complete"]:
+            response["note"] = (
+                "The drawing has not been read to the end yet, so nothing is listed. "
+                "Call the tool again with the same arguments within a few minutes."
+            )
+        return response
+
     def list_block_references(
         self,
         scope: str,
         block_name: str | None,
         has_attributes: bool | None,
         limit: int,
+        include_nested: bool = False,
     ) -> dict:
         safe_limit = min(max(1, limit), self.settings.max_query_results)
+        if include_nested:
+            if has_attributes is not None:
+                raise ValidationError("has_attributes cannot be combined with include_nested.")
+            return self._list_block_placements(scope, block_name, safe_limit)
         refs = self.adapter.list_block_references(
             scope, block_name, has_attributes, safe_limit
         )

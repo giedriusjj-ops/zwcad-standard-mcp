@@ -28,6 +28,7 @@ class Settings:
     transport: str = "stdio"
     adapter: str = "com"
     log_level: str = "INFO"
+    tool_set: str = "all"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -41,4 +42,5 @@ class Settings:
             transport=os.getenv("ZWCAD_MCP_TRANSPORT", "stdio").strip().lower(),
             adapter=os.getenv("ZWCAD_MCP_ADAPTER", "com").strip().lower(),
             log_level=os.getenv("ZWCAD_MCP_LOG_LEVEL", "INFO").strip().upper(),
+            tool_set=os.getenv("ZWCAD_MCP_TOOLS", "all").strip().lower() or "all",
         )

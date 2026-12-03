@@ -79,7 +79,22 @@ Every result should return a handle that can be queried again.
 15. `replace_block_references` with `where="nested"`: `symbols_affected` in the preview equals the change in `nested_count` after execution.
 16. Both tools refuse to run without `confirm=true`, and without `ZWCAD_MCP_ALLOW_WRITE=true`. One undo in ZWCAD reverts one run.
 
-## G. Large-drawing performance
+## G. Lighting tools
+
+Each case has a script in `tests/live/` that runs it on throwaway copies and prints `MATCH`.
+
+1. Positions (`live_placements.py`): the position of every nested luminaire equals its position in a copy of the drawing where all blocks were exploded, one to one, within 0.01 units.
+2. Counts (`live_counts.py`): totals with `include_nested=true` are the same through both counting paths, and the same as before the lighting tools were added.
+3. Areas, rooms, lengths (`live_areas.py`): `measure_areas` equals ZWCAD's own area for each outline, including one with an arc side; per-outline counts plus `unassigned` equal the total and equal a count made in the exploded copy; `measure_lengths` equals the sum of ZWCAD's own lengths.
+4. Schedule (`live_schedule.py`): the written `.xlsx` and `.csv` are read back and equal `count_block_references` row by row; Excel opens the workbook with the same cells.
+5. Rules (`live_rules.py`): planted violations (wrong, off and frozen layers, doubles, resized, stretched, mirrored) are reported exactly; after `fix_block_layers` only the symbol on a locked layer is left, and no total changed.
+6. Text (`live_text.py`): planted labels of every kind are found exactly; a swap of two codes in one call exchanges the counts and keeps the formatting codes; a label whose formatting interrupts the code is skipped and reported.
+7. Legend (`live_legend.py`): the table's cells read back equal the count; counting with `exclude_layers` gives the totals from before the legend was drawn.
+8. Comparison (`live_compare.py`): a second copy with three luminaires added, two deleted, one moved and one room block moved is reported exactly; both drawings and both files are unmodified, and the drawing that was active is active again.
+9. Fresh reads (`live_fresh.py`): after a symbol is moved and put on another layer, an outline stretched, a text changed, and a line, a circle and a line inside a block lengthened by hand (nothing added or removed), every tool's next answer shows the edit. The same script checks that a line, a circle, an old-style 2D polyline and a 3D polyline on one layer add up to ZWCAD's own lengths, and that a label inside a block with its own base point names the zone ZWCAD shows it in.
+10. Still to do by hand: after one run of `fix_block_layers`, `replace_text` or `draw_block_legend`, one undo in ZWCAD reverts that run.
+
+## H. Large-drawing performance
 
 Choose at least:
 

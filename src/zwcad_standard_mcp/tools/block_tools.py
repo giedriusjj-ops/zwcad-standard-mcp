@@ -27,8 +27,9 @@ def register_block_tools(mcp: Any, service: CadService) -> None:
         by_layer: bool = False,
         include_nested: bool = False,
         limit: int = 100,
+        exclude_layers: list[str] | None = None,
     ) -> dict:
-        """Count block references per block name, without the row limit of list_block_references; use it for quantity take-offs such as luminaires or other symbols. name_pattern filters by block name (case-insensitive, * and ? wildcards, for example *LIGHT*); layer keeps only references on that layer; by_layer=true adds a per-layer breakdown. include_nested=true also counts references that sit inside other blocks (for example objects pasted as a block), multiplied by how often the containing block is used; this is slower, and when nested_complete is false, call again to continue. Returns the most used blocks first, up to limit."""
+        """Count block references per block name, without the row limit of list_block_references; use it for quantity take-offs such as luminaires or other symbols. name_pattern filters by block name (case-insensitive, * and ? wildcards, for example *LIGHT*); layer keeps only references shown on that layer; by_layer=true adds a per-layer breakdown; exclude_layers leaves out references shown on those layers (patterns allowed), for example the sample symbols of a legend, and reports how many were left out. include_nested=true also counts references that sit inside other blocks (for example objects pasted as a block), once for every placed copy of the containing block; with it, layer, by_layer and exclude_layers apply to the nested references too (a nested symbol on layer 0 takes the layer of the block that holds it). This is slower, and when complete or nested_complete is false, call again to continue. Returns the most used blocks first, up to limit."""
         return invoke(
             service.count_block_references,
             scope,
@@ -37,6 +38,7 @@ def register_block_tools(mcp: Any, service: CadService) -> None:
             by_layer,
             include_nested,
             limit,
+            exclude_layers,
         )
 
     @mcp.tool()
@@ -45,14 +47,16 @@ def register_block_tools(mcp: Any, service: CadService) -> None:
         block_name: str | None = None,
         has_attributes: bool | None = None,
         limit: int = 200,
+        include_nested: bool = False,
     ) -> dict:
-        """Query the actual block references in model space or layouts, optionally filtered by block name and by whether they have attributes."""
+        """Query the actual block references in model space or layouts, optionally filtered by block name and by whether they have attributes. include_nested=true also lists references that sit inside other blocks, one row per visible occurrence, each with its real position in the drawing, the layer it is shown on, the blocks that contain it and its path of handles; block_name then accepts * and ? wildcards, has_attributes cannot be used, and when complete is false, call again to continue."""
         return invoke(
             service.list_block_references,
             scope,
             block_name,
             has_attributes,
             limit,
+            include_nested,
         )
 
     @mcp.tool()

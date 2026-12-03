@@ -112,6 +112,47 @@ Tools:
 - rename_block
 - replace_block_references
 
+### Scenario H: a luminaire schedule, per room or per layer
+
+Goal: hand over quantities as a spreadsheet, split by room or layer, where the rooms are either closed outlines on a layer or room blocks placed several times, and every number can be reconciled with the total.
+
+Tools:
+
+- export_block_schedule
+- count_blocks_by_area
+- measure_areas
+- measure_lengths
+
+### Scenario I: what changed between two revisions
+
+Goal: with the older and the newer drawing both open, get exact counts of luminaires added, removed, moved and changed, with coordinates, without reading either drawing object by object into the conversation.
+
+Tools:
+
+- list_documents
+- compare_block_placements
+
+### Scenario J: can the counts be trusted
+
+Goal: find symbols on the wrong layer, doubled on one spot, resized or hidden before quantities are reported, and repair the layer mistakes with a preview.
+
+Tools:
+
+- check_block_rules
+- fix_block_layers
+
+### Scenario K: renumbering labels and drawing a legend
+
+Goal: find and replace circuit numbers or type codes wherever they are written (text, multiline text, leaders, attributes, inside blocks) without touching formatting, and draw a quantity table into the drawing.
+
+Tools:
+
+- find_text
+- replace_text
+- draw_block_legend
+
+All of scenarios H to K rest on one piece of arithmetic: the real position, rotation, size and shown layer of every block reference, including references inside other blocks. It is computed once per drawing and checked against a copy of the same drawing in which every block was exploded.
+
 ## 3. Not included in the first version
 
 - Executing arbitrary CAD command strings
@@ -121,5 +162,8 @@ Tools:
 - Boolean operations and complex 3D modeling
 - Writing properties of arbitrary objects by reflection
 - Automatically saving over the original file
+- Lighting calculations (lux levels, spacing, uniformity) and photometric data
+- Recognising rooms from wall lines; a room is a closed outline on a layer or a room block
+- Updating a legend table that was drawn earlier
 
 These capabilities either carry high risk or need clearer user scenarios and compatibility testing on a real machine.
