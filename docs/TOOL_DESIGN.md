@@ -1,21 +1,21 @@
-# Tool Design: 从用户场景倒推 MCP 能力
+# Tool Design: deriving MCP capabilities from user scenarios
 
-## 1. 设计原则
+## 1. Design principles
 
-### 不暴露万能反射工具
+### Do not expose all-purpose reflection tools
 
-禁止提供以下形式：
+Tools of the following form are prohibited:
 
 ```text
 invoke_com_method(class_name, method_name, args)
 execute_command(command_string)
 ```
 
-原因：权限边界过大、参数不可校验、结果难审计、模型选择不稳定。
+Reasons: the permission boundary is too wide, the parameters cannot be validated, the results are hard to audit, and the model's choice of tool becomes unstable.
 
-### 使用中等粒度、批量优先
+### Use medium granularity and prefer batches
 
-推荐：
+Recommended:
 
 ```text
 update_entity_properties(handles, properties)
@@ -24,23 +24,23 @@ create_entities_batch(entities)
 plot_layouts(layout_names, output_dir)
 ```
 
-这些 Tool 既能被 Skill 编排，又不会把每个对象拆成大量 MCP 往返。
+These tools can be orchestrated by a Skill, yet they do not need a separate MCP round trip for every object.
 
-### 先读后写
+### Read before writing
 
-每个高风险场景采用：
+Every high-risk scenario follows:
 
 ```text
-诊断 → 查询 → dry_run 预览 → 用户确认 → 执行 → 再读取验证
+diagnose → query → dry_run preview → user confirms → execute → read again to verify
 ```
 
-## 2. 场景与依赖工具
+## 2. Scenarios and the tools they depend on
 
-### 场景 A：陌生图纸快速盘点
+### Scenario A: quick inventory of an unfamiliar drawing
 
-目标：用户收到供应商图纸后快速了解图层、实体、块和布局。
+Goal: after receiving a supplier's drawing, the user quickly understands its layers, entities, blocks and layouts.
 
-工具：
+Tools:
 
 - diagnose_cad
 - get_current_document
@@ -49,11 +49,11 @@ plot_layouts(layout_names, output_dir)
 - list_block_references
 - list_layouts
 
-### 场景 B：导入对象图层和属性归一化
+### Scenario B: normalizing the layers and properties of imported objects
 
-目标：解决对象全部在 0 层、颜色固定、线型不随层。
+Goal: correct objects that are all on layer 0, with explicitly assigned colors and with linetypes that are not ByLayer.
 
-工具：
+Tools:
 
 - get_selected_entities
 - ensure_layers
@@ -61,45 +61,109 @@ plot_layouts(layout_names, output_dir)
 - update_entity_properties
 - get_entity_details
 
-### 场景 C：参数化生成简单图形
+### Scenario C: generating simple geometry from parameters
 
-目标：减少矩形板、孔阵列、文字和尺寸的重复绘制。
+Goal: reduce the repeated drawing of rectangular plates, hole arrays, text and dimensions.
 
-工具：
+Tools:
 
 - ensure_layers
 - create_entities_batch
 - get_entity_details
 
-### 场景 D：多布局批量出图
+### Scenario D: batch plotting of many layouts
 
-目标：减少逐个切换布局和命名 PDF 的操作。
+Goal: reduce the work of switching layouts one by one and naming the PDFs.
 
-工具：
+Tools:
 
 - get_current_document
 - list_layouts
 - plot_layouts
 
-### 场景 E：标准版标题栏批量维护
+### Scenario E: bulk maintenance of Standard-edition title blocks
 
-目标：处理各布局中的属性块标题栏。
+Goal: maintain the title blocks (which are attribute blocks) in each layout.
 
-工具：
+Tools:
 
 - list_block_references
 - get_block_attributes
 - update_block_attributes
 - save_document
 
-## 3. 暂不纳入首版
+### Scenario F: quantities of symbols such as luminaires
 
-- 任意 CAD 命令字符串执行
-- 图层删除和强制清理
-- XREF 绑定、拆离和路径修复
-- 动态块参数编辑
-- 布尔运算和复杂 3D 建模
-- 任意对象反射式属性写入
-- 自动保存覆盖原文件
+Goal: count how many of each block a drawing contains, including blocks placed inside other blocks (for example a room layout pasted as a block), without reading every reference into the conversation.
 
-这些能力要么风险高，要么需要更明确的用户场景和实机兼容验证。
+Tools:
+
+- count_block_references
+- list_block_definitions
+- list_block_references
+
+### Scenario G: renaming a symbol or swapping one symbol for another
+
+Goal: give a block a new name, or make references of one block use another block, in the drawing and inside other blocks, with an exact preview of how many symbols change before anything is written.
+
+Tools:
+
+- count_block_references
+- rename_block
+- replace_block_references
+
+### Scenario H: a luminaire schedule, per room or per layer
+
+Goal: hand over quantities as a spreadsheet, split by room or layer, where the rooms are either closed outlines on a layer or room blocks placed several times, and every number can be reconciled with the total.
+
+Tools:
+
+- export_block_schedule
+- count_blocks_by_area
+- measure_areas
+- measure_lengths
+
+### Scenario I: what changed between two revisions
+
+Goal: with the older and the newer drawing both open, get exact counts of luminaires added, removed, moved and changed, with coordinates, without reading either drawing object by object into the conversation.
+
+Tools:
+
+- list_documents
+- compare_block_placements
+
+### Scenario J: can the counts be trusted
+
+Goal: find symbols on the wrong layer, doubled on one spot, resized or hidden before quantities are reported, and repair the layer mistakes with a preview.
+
+Tools:
+
+- check_block_rules
+- fix_block_layers
+
+### Scenario K: renumbering labels and drawing a legend
+
+Goal: find and replace circuit numbers or type codes wherever they are written (text, multiline text, leaders, attributes, inside blocks) without touching formatting, and draw a quantity table into the drawing.
+
+Tools:
+
+- find_text
+- replace_text
+- draw_block_legend
+
+All of scenarios H to K rest on one piece of arithmetic: the real position, rotation, size and shown layer of every block reference, including references inside other blocks. It is computed once per drawing and checked against a copy of the same drawing in which every block was exploded.
+
+## 3. Not included in the first version
+
+- Executing arbitrary CAD command strings
+- Deleting layers and forced purging
+- Binding and detaching XREFs, and repairing their paths
+- Editing dynamic block parameters
+- Boolean operations and complex 3D modeling
+- Writing properties of arbitrary objects by reflection
+- Automatically saving over the original file
+- Lighting calculations (lux levels, spacing, uniformity) and photometric data
+- Recognising rooms from wall lines; a room is a closed outline on a layer or a room block
+- Updating a legend table that was drawn earlier
+
+These capabilities either carry high risk or need clearer user scenarios and compatibility testing on a real machine.

@@ -24,8 +24,11 @@ from zwcad_standard_mcp.models import (
     PlotScopeRequest,
     TransformRequest,
 )
+from zwcad_standard_mcp.paths import PathPolicy, check_block_name, safe_extension
 from zwcad_standard_mcp.permissions.policy import PermissionLevel
 from zwcad_standard_mcp.permissions_bridge import require_permission
+
+from .lighting_service import collect_placements
 
 
 # In-memory batch job registry. Jobs are transient; they live only as long as the
@@ -34,6 +37,8 @@ from zwcad_standard_mcp.permissions_bridge import require_permission
 _BATCH_JOBS: dict[str, dict[str, Any]] = {}
 _BATCH_JOB_LOCK = threading.Lock()
 _BATCH_JOB_SEQ = itertools.count(1)
+_BATCH_OPERATIONS = frozenset({"plot_pdf"})
+_PLOT_OVERRIDE_POLICIES = frozenset({"temporary", "persistent"})
 
 
 def _utc_now() -> str:
@@ -142,6 +147,7 @@ class CadService:
     def __init__(self, adapter: CadAdapter, settings: Settings) -> None:
         self.adapter = adapter
         self.settings = settings
+        self.paths = PathPolicy(settings.allowed_dirs)
 
     def _limit(self, items: list[Any], label: str) -> None:
         if len(items) > self.settings.max_batch_size:
@@ -149,8 +155,17 @@ class CadService:
                 f"{label} contains {len(items)} items; maximum is {self.settings.max_batch_size}."
             )
 
+    def _require_write_enabled(self) -> None:
+        # Server-side switch set by the operator. Unlike the per-call confirm
+        # flags, the calling model cannot turn this on.
+        if not self.settings.allow_write:
+            raise WriteDisabledError(
+                "Write operations are disabled. Set ZWCAD_MCP_ALLOW_WRITE=true in the "
+                "server environment and restart the server to enable them."
+            )
+
     def _ensure_write(self) -> None:
-        # Per-call confirmation is enforced by require_permission() before this
+        # The write switch and per-call confirmation are checked before this
         # method runs. Here we only guard against read-only documents.
         document = self.adapter.get_current_document()
         if document.get("readonly"):
@@ -169,7 +184,9 @@ class CadService:
     def diagnose_cad(self) -> dict:
         result = self.adapter.diagnose()
         result["server_policy"] = {
-            "permission_model": "per-call confirm (v2)",
+            "permission_model": "server write switch + folder allowlist + per-call confirm",
+            "allow_write": self.settings.allow_write,
+            "allowed_dirs": self.paths.roots,
             "write_requires_confirm": True,
             "delete_requires_second_confirm": True,
             "save_requires_path_and_confirm": True,
@@ -193,7 +210,8 @@ class CadService:
         return {"success": True, "data": self.adapter.activate_document(name)}
 
     def scan_cad_folder(self, path: str, recursive: bool = False) -> dict:
-        return {"success": True, "data": self.adapter.scan_cad_folder(path, recursive)}
+        root = self.paths.check(path, "path")
+        return {"success": True, "data": self.adapter.scan_cad_folder(str(root), recursive)}
 
     def open_document(
         self,
@@ -202,7 +220,7 @@ class CadService:
         dry_run: bool = True,
         confirm: bool = False,
     ) -> dict:
-        target = Path(path).expanduser()
+        target = self.paths.check_cad_file(path, "path")
         if dry_run:
             return {
                 "success": True,
@@ -210,8 +228,12 @@ class CadService:
                 "path": str(target),
                 "read_only": read_only,
             }
-        # Opening is a read-only filesystem/CAD operation; no permission gate.
-        return {"success": True, "dry_run": False, "data": self.adapter.open_document(path, read_only)}
+        # Opening does not modify a drawing, but ZWCAD may auto-load scripts that
+        # sit next to it, so it is limited to allowed folders and confirmed.
+        rejection = require_permission(PermissionLevel.OPEN, confirm=confirm, operation="open_document")
+        if rejection:
+            return rejection
+        return {"success": True, "dry_run": False, "data": self.adapter.open_document(str(target), read_only)}
 
     def close_document(
         self,
@@ -227,8 +249,10 @@ class CadService:
                 "name": name,
                 "save_changes": save_changes,
             }
+        if save_changes:
+            self._require_write_enabled()
         # Closing may discard unsaved changes, so treat as MODIFY.
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="close_document")
         if rejection:
             return rejection
         return {"success": True, "dry_run": False, "data": self.adapter.close_document(name, save_changes)}
@@ -248,6 +272,23 @@ class CadService:
         if files is not None and len(files) != total:
             total = len(files)
 
+        if files:
+            if operation not in _BATCH_OPERATIONS:
+                raise ValidationError(
+                    f"Unsupported batch operation: {operation}. "
+                    f"Supported: {', '.join(sorted(_BATCH_OPERATIONS))}"
+                )
+            self._limit(files, "files")
+            files = [
+                str(self.paths.check_cad_file(item, f"files[{index}]"))
+                for index, item in enumerate(files)
+            ]
+            if not output_dir:
+                raise ValidationError("output_dir is required when files are provided.")
+            output_dir = str(self.paths.check(output_dir, "output_dir"))
+            config = dict(config or {})
+            config["extension"] = safe_extension(config.get("extension", "pdf"), "config.extension")
+
         if dry_run:
             return {
                 "success": True,
@@ -260,7 +301,7 @@ class CadService:
 
         # A batch job that actually executes operations is a mutating workflow.
         if files:
-            rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+            rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="create_batch_job")
             if rejection:
                 return rejection
 
@@ -326,17 +367,17 @@ class CadService:
         return {"success": True, "data": self.adapter.get_drawing_extents()}
 
     def save_document(self, file_path: str | None, confirm: bool) -> dict:
-        rejection = require_permission(PermissionLevel.SAVE, confirm=confirm, file_path=file_path)
+        self._require_write_enabled()
+        target = self.paths.check_cad_file(file_path, "file_path") if file_path else None
+        rejection = require_permission(
+            PermissionLevel.SAVE, confirm=confirm, file_path=file_path, operation="save_document"
+        )
         if rejection:
             return rejection
         self._ensure_write()
-        if not confirm:
-            raise ValidationError("Saving requires confirm=true after the user has reviewed the target path.")
-        if file_path:
-            target = Path(file_path).expanduser()
-            if target.exists() and not target.is_file():
-                raise ValidationError(f"Save target is not a file: {target}")
-        result = self.adapter.save_document(file_path)
+        if target is not None and target.exists() and not target.is_file():
+            raise ValidationError(f"Save target is not a file: {target}")
+        result = self.adapter.save_document(str(target) if target is not None else None)
         return {"success": True, "data": result}
 
     def audit_drawing(self, sample_limit: int = 30) -> dict:
@@ -372,7 +413,8 @@ class CadService:
             )
         if dry_run:
             return {"success": True, "dry_run": True, "planned": plan}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="ensure_layers")
         if rejection:
             return rejection
         self._ensure_write()
@@ -444,7 +486,8 @@ class CadService:
             plan.append({"success": True, "handle": item["handle"], "changes": changes})
         if dry_run:
             return {"success": True, "dry_run": True, "planned": plan}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="update_entity_properties")
         if rejection:
             return rejection
         self._ensure_write()
@@ -480,7 +523,8 @@ class CadService:
                 "target_properties": properties,
                 "entities": selected,
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="normalize_selected_entities")
         if rejection:
             return rejection
         self._ensure_write()
@@ -501,7 +545,8 @@ class CadService:
                 "params": request.params,
                 "entities": self.adapter.get_entity_details(request.handles),
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="transform_entities")
         if rejection:
             return rejection
         self._ensure_write()
@@ -513,17 +558,21 @@ class CadService:
         current = self.adapter.get_entity_details(handles)
         if dry_run:
             return {"success": True, "dry_run": True, "entities_to_delete": current}
-        rejection = require_permission(PermissionLevel.DELETE, confirm=confirm, second_confirm=second_confirm)
+        self._require_write_enabled()
+        rejection = require_permission(
+            PermissionLevel.DELETE, confirm=confirm, second_confirm=second_confirm, operation="delete_entities"
+        )
         if rejection:
             return rejection
         self._ensure_write()
-        if not confirm:
-            raise ValidationError("Deleting entities requires confirm=true after previewing the handles.")
         results = self.adapter.delete_entities(handles)
         return {"success": True, "dry_run": False, **self._summary(results)}
 
     def create_entities(self, entities: list[EntityCreateSpec], dry_run: bool = True, confirm: bool = False) -> dict:
         self._limit(entities, "entities")
+        for index, item in enumerate(entities):
+            if item.entity_type == "block" and "name" in item.params:
+                check_block_name(item.params["name"], f"entities[{index}].params.name")
         if dry_run:
             return {
                 "success": True,
@@ -531,7 +580,8 @@ class CadService:
                 "entity_count": len(entities),
                 "planned": [item.model_dump() for item in entities],
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="create_entities")
         if rejection:
             return rejection
         self._ensure_write()
@@ -566,6 +616,12 @@ class CadService:
         confirm: bool = False,
     ) -> dict:
         self._limit(layout_names, "layout_names")
+        output = self.paths.check(output_dir, "output_dir")
+        extension = safe_extension(extension)
+        if override_policy not in _PLOT_OVERRIDE_POLICIES:
+            raise ValidationError(
+                f"override_policy must be one of: {', '.join(sorted(_PLOT_OVERRIDE_POLICIES))}"
+            )
         available = {item["name"] for item in self.adapter.list_layouts()}
         missing = [name for name in layout_names if name not in available]
         if missing:
@@ -576,21 +632,24 @@ class CadService:
             planned = [
                 {
                     "layout": name,
-                    "file_path": str(Path(output_dir) / f"{stem}-{name}.{extension.lstrip('.')}"),
+                    "file_path": str(output / f"{stem}-{name}.{extension}"),
                     "scope_type": scope_type,
                 }
                 for name in layout_names
             ]
             return {"success": True, "dry_run": True, "planned": planned}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        if override_policy != "temporary":
+            # Keeping the changed plot settings modifies the drawing.
+            self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="plot_layouts")
         if rejection:
             return rejection
         self._ensure_write()
         results = self.adapter.plot_layouts(
             layout_names,
-            output_dir,
+            str(output),
             plot_configuration,
-            extension.lstrip("."),
+            extension,
             scope_type=scope_type,
             window_lower_left=window_lower_left,
             window_upper_right=window_upper_right,
@@ -603,18 +662,20 @@ class CadService:
         return {"success": True, "dry_run": False, **self._summary(results)}
 
     def export_drawing(self, base_file_path: str, extension: str, dry_run: bool = True, confirm: bool = False) -> dict:
+        base = str(self.paths.check(base_file_path, "base_file_path"))
+        extension = safe_extension(extension)
         if dry_run:
             return {
                 "success": True,
                 "dry_run": True,
-                "base_file_path": base_file_path,
+                "base_file_path": base,
                 "extension": extension.upper(),
             }
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="export_drawing")
         if rejection:
             return rejection
         self._ensure_write()
-        return {"success": True, "dry_run": False, "data": self.adapter.export_drawing(base_file_path, extension)}
+        return {"success": True, "dry_run": False, "data": self.adapter.export_drawing(base, extension)}
 
     def verify_export_files(
         self,
@@ -625,19 +686,379 @@ class CadService:
     ) -> dict:
         if not file_paths:
             raise ValidationError("file_paths cannot be empty.")
+        self._limit(file_paths, "file_paths")
+        checked = [
+            str(self.paths.check(item, f"file_paths[{index}]"))
+            for index, item in enumerate(file_paths)
+        ]
         return {
             "success": True,
             "data": self.adapter.verify_export_files(
-                file_paths,
+                checked,
                 layout_names=layout_names,
                 min_size_bytes=min_size_bytes,
                 expected_plot_range=expected_plot_range,
             ),
         }
 
-    def list_block_definitions(self, detail: bool = False) -> dict:
-        blocks = self.adapter.list_block_definitions(detail)
-        return {"success": True, "count": len(blocks), "data": blocks}
+    def list_block_definitions(
+        self,
+        detail: bool = False,
+        name_pattern: str | None = None,
+        include_anonymous: bool = False,
+        limit: int = 200,
+    ) -> dict:
+        safe_limit = min(max(1, limit), self.settings.max_query_results)
+        result = self.adapter.list_block_definitions(detail, name_pattern, include_anonymous, safe_limit)
+        blocks = result.pop("blocks")
+        return {
+            "success": True,
+            "count": len(blocks),
+            "truncated": result["matching"] > len(blocks),
+            **result,
+            "data": blocks,
+        }
+
+    def _existing_block(self, name: str, label: str) -> dict:
+        if not name or not name.strip():
+            raise ValidationError(f"{label} is required.")
+        info = self.adapter.get_block_definition_info(name.strip())
+        if info is None:
+            raise ValidationError(f"{label}: block '{name}' does not exist in the active drawing.")
+        if info["is_layout"] or info["name"].startswith("*"):
+            raise ValidationError(
+                f"{label}: '{info['name']}' is a layout or an internal block and cannot be used here."
+            )
+        if info["is_xref"]:
+            raise ValidationError(f"{label}: '{info['name']}' is an external reference.")
+        return info
+
+    def rename_block(
+        self, old_name: str, new_name: str, dry_run: bool = True, confirm: bool = False
+    ) -> dict:
+        old = self._existing_block(old_name, "old_name")
+        target = check_block_name(new_name, "new_name")
+        if target == old["name"]:
+            raise ValidationError("new_name is the same as the current name.")
+        if target.lower() != old["name"].lower() and self.adapter.get_block_definition_info(target):
+            raise ValidationError(
+                f"A block named '{target}' already exists. Use replace_block_references to "
+                "switch references over to it."
+            )
+        counted = self.adapter.count_block_references("all_layouts", old["name"], None, False, False)
+        plan = {
+            "old_name": old["name"],
+            "new_name": target,
+            "direct_references": sum(counted["counts"].values()),
+            "note": (
+                "A rename changes the block definition once. Every reference follows, including "
+                "references inside other blocks; geometry, positions and counts stay the same."
+            ),
+        }
+        if dry_run:
+            return {"success": True, "dry_run": True, "planned": plan}
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="rename_block")
+        if rejection:
+            return rejection
+        self._ensure_write()
+        self.adapter.rename_block(old["name"], target)
+        renamed = self.adapter.get_block_definition_info(target)
+        old_gone = (
+            target.lower() == old["name"].lower()
+            or self.adapter.get_block_definition_info(old["name"]) is None
+        )
+        after = self.adapter.count_block_references("all_layouts", target, None, False, False)
+        direct_after = sum(after["counts"].values())
+        verified = bool(renamed) and renamed["name"] == target and old_gone
+        return {
+            "success": verified,
+            "dry_run": False,
+            **plan,
+            "direct_references_after": direct_after,
+            "verified": verified and direct_after == plan["direct_references"],
+        }
+
+    def replace_block_references(
+        self,
+        old_name: str,
+        new_name: str,
+        where: str = "direct",
+        scope: str = "all_layouts",
+        layer: str | None = None,
+        handles: list[str] | None = None,
+        inside_blocks: list[str] | None = None,
+        dry_run: bool = True,
+        confirm: bool = False,
+    ) -> dict:
+        if where not in {"direct", "nested", "all"}:
+            raise ValidationError("where must be 'direct', 'nested' or 'all'.")
+        old = self._existing_block(old_name, "old_name")
+        new = self._existing_block(new_name, "new_name")
+        if old["name"].lower() == new["name"].lower():
+            raise ValidationError("old_name and new_name are the same block.")
+        if handles:
+            if where != "direct":
+                raise ValidationError("handles can only be used with where='direct'.")
+            self._limit(handles, "handles")
+        if inside_blocks:
+            if where == "direct":
+                raise ValidationError("inside_blocks needs where='nested' or where='all'.")
+            self._limit(inside_blocks, "inside_blocks")
+            inside_blocks = [
+                self._existing_block(name, f"inside_blocks[{index}]")["name"]
+                for index, name in enumerate(inside_blocks)
+            ]
+
+        plan = self.adapter.plan_block_replacement(
+            old["name"], new["name"], where, scope, layer, handles or None, inside_blocks or None
+        )
+        direct, nested = plan["direct"], plan["nested"]
+        summary: dict[str, Any] = {"old_name": old["name"], "new_name": new["name"], "where": where}
+        warnings: list[str] = []
+        if where in ("direct", "all"):
+            summary["direct"] = {
+                "count": len(direct["handles"]),
+                "by_layer": dict(sorted(direct["by_layer"].items(), key=lambda pair: -pair[1])),
+                "with_attributes": direct["with_attributes"],
+                "sample_handles": direct["handles"][:20],
+                "skipped": direct["skipped"],
+            }
+            if direct["with_attributes"]:
+                warnings.append(
+                    f"{direct['with_attributes']} references have attributes; attribute values are "
+                    "not carried over to the new block."
+                )
+        if where in ("nested", "all"):
+            instances = nested.get("instances")
+            rows = []
+            for name, inside in nested["containers"].items():
+                row: dict[str, Any] = {"block_name": name, "references_inside": inside}
+                if instances is not None:
+                    row["placed_instances"] = instances.get(name, 0)
+                    row["symbols_affected"] = inside * instances.get(name, 0)
+                rows.append(row)
+            rows.sort(key=lambda row: (-row.get("symbols_affected", row["references_inside"]), row["block_name"].lower()))
+            summary["nested"] = {
+                "complete": bool(nested["complete"]),
+                "blocks_to_change": len(rows),
+                "references_to_change": sum(row["references_inside"] for row in rows),
+                "symbols_affected": (
+                    sum(row["symbols_affected"] for row in rows) if instances is not None else None
+                ),
+                "containers": rows[: self.settings.max_query_results],
+                "excluded": nested["excluded"],
+                "definitions_scanned": nested["definitions_scanned"],
+                "definitions_total": nested["definitions_total"],
+            }
+            summary["nested_complete"] = bool(nested["complete"])
+            if not nested["complete"]:
+                warnings.append(
+                    "The search inside block definitions ran out of time. Run this preview again "
+                    "with the same arguments until nested_complete is true."
+                )
+            elif rows:
+                warnings.append(
+                    "Changing a reference inside a block changes every placed copy of that block."
+                )
+        if warnings:
+            summary["warnings"] = warnings
+
+        if dry_run:
+            return {"success": True, "dry_run": True, **summary}
+        if where in ("nested", "all") and not nested["complete"]:
+            return {
+                "success": False,
+                "dry_run": False,
+                "message": (
+                    "Nothing was changed: the search inside block definitions is not finished. "
+                    "Run the preview (dry_run=true) again until nested_complete is true, then execute."
+                ),
+                **summary,
+            }
+        self._require_write_enabled()
+        rejection = require_permission(
+            PermissionLevel.MODIFY, confirm=confirm, operation="replace_block_references"
+        )
+        if rejection:
+            return rejection
+        self._ensure_write()
+        result = self.adapter.replace_block_references(
+            old["name"],
+            new["name"],
+            direct["handles"] if where in ("direct", "all") else [],
+            list(nested["containers"]) if where in ("nested", "all") else [],
+        )
+        return {
+            "success": not result["failed"],
+            "dry_run": False,
+            **summary,
+            "result": {
+                "direct_replaced": result["direct_replaced"],
+                "nested_replaced": result["nested_replaced"],
+                "nested_references_replaced": sum(result["nested_replaced"].values()),
+                "failed": result["failed"],
+            },
+        }
+
+    def count_block_references(
+        self,
+        scope: str = "all_layouts",
+        name_pattern: str | None = None,
+        layer: str | None = None,
+        by_layer: bool = False,
+        include_nested: bool = False,
+        limit: int = 100,
+        exclude_layers: list[str] | None = None,
+    ) -> dict:
+        safe_limit = min(max(1, limit), self.settings.max_query_results)
+        exclude_layers = [item for item in (exclude_layers or []) if item and item.strip()]
+        if exclude_layers or (include_nested and (layer or by_layer)):
+            # Layer questions about nested symbols need each symbol's own position
+            # in the nesting, not just a multiplication of counts.
+            return self._count_block_placements(
+                scope, name_pattern, layer, by_layer, include_nested, safe_limit, exclude_layers
+            )
+        result = self.adapter.count_block_references(scope, name_pattern, layer, by_layer, include_nested)
+        counts: dict[str, int] = result["counts"]
+        layers: dict[str, dict[str, int]] = result.get("layers", {})
+        nested = result.get("nested")
+        nested_counts: dict[str, int] = nested["counts"] if nested else {}
+
+        rows = []
+        for name in set(counts) | set(nested_counts):
+            row: dict[str, Any] = {"block_name": name, "count": counts.get(name, 0)}
+            if nested is not None:
+                row["nested_count"] = nested_counts.get(name, 0)
+                row["total_count"] = row["count"] + row["nested_count"]
+            if by_layer:
+                row["layers"] = dict(sorted(layers.get(name, {}).items(), key=lambda pair: -pair[1]))
+            rows.append(row)
+        rows.sort(key=lambda row: (-row.get("total_count", row["count"]), row["block_name"].lower()))
+
+        response: dict[str, Any] = {
+            "success": True,
+            "complete": bool(result["complete"]),
+            "total_references": sum(counts.values()),
+            "distinct_blocks": len(rows),
+            "truncated": len(rows) > safe_limit,
+            "data": rows[:safe_limit],
+        }
+        if nested is not None:
+            response["nested_complete"] = bool(nested["complete"])
+            response["total_nested_references"] = sum(nested_counts.values())
+            response["definitions_scanned"] = nested.get("definitions_scanned", 0)
+            if not nested["complete"]:
+                response["note"] = (
+                    "Nested counting ran out of time, so nested_count values may be too low. "
+                    "Call the tool again with the same arguments within a few minutes: it "
+                    "continues from the block definitions already read."
+                )
+        if not result["complete"]:
+            response["note"] = (
+                "Counting stopped at the time limit, so counts are too low. "
+                "Narrow the request with name_pattern, layer or scope."
+            )
+        return response
+
+    def _count_block_placements(
+        self,
+        scope: str,
+        name_pattern: str | None,
+        layer: str | None,
+        by_layer: bool,
+        include_nested: bool,
+        safe_limit: int,
+        exclude_layers: list[str],
+    ) -> dict:
+        patterns = [name_pattern] if name_pattern and name_pattern.strip() else []
+        collected = collect_placements(self.adapter, scope, patterns, layer, exclude_layers)
+        rows_by_name: dict[str, dict[str, Any]] = {}
+        for placement in collected["placements"]:
+            if placement.depth and not include_nested:
+                continue
+            row = rows_by_name.setdefault(
+                placement.block_name,
+                {"block_name": placement.block_name, "count": 0, "nested_count": 0, "in_xref_count": 0, "layers": {}},
+            )
+            row["nested_count" if placement.depth else "count"] += 1
+            if placement.in_xref:
+                row["in_xref_count"] += 1
+            row["layers"][placement.effective_layer] = row["layers"].get(placement.effective_layer, 0) + 1
+
+        rows = []
+        for row in rows_by_name.values():
+            shaped: dict[str, Any] = {"block_name": row["block_name"], "count": row["count"]}
+            if include_nested:
+                shaped["nested_count"] = row["nested_count"]
+                shaped["total_count"] = row["count"] + row["nested_count"]
+            if row["in_xref_count"]:
+                shaped["in_xref_count"] = row["in_xref_count"]
+            if by_layer:
+                shaped["layers"] = dict(sorted(row["layers"].items(), key=lambda pair: (-pair[1], pair[0])))
+            rows.append(shaped)
+        rows.sort(key=lambda row: (-row.get("total_count", row["count"]), row["block_name"].lower()))
+
+        complete = bool(collected["complete"])
+        response: dict[str, Any] = {
+            "success": True,
+            "complete": complete,
+            "total_references": sum(row["count"] for row in rows),
+            "distinct_blocks": len(rows),
+            "truncated": len(rows) > safe_limit,
+            "data": rows[:safe_limit],
+            "excluded_references": collected["excluded"],
+            "definitions_scanned": collected["definitions_scanned"],
+        }
+        if include_nested:
+            response["nested_complete"] = complete
+            response["total_nested_references"] = sum(row["nested_count"] for row in rows)
+        if collected["not_expanded"]:
+            response["not_expanded"] = collected["not_expanded"][:safe_limit]
+        if not complete:
+            response["note"] = (
+                "The drawing has not been read to the end yet, so no counts are shown. "
+                "Call the tool again with the same arguments within a few minutes: it "
+                "continues from what was already read."
+            )
+        return response
+
+    def _list_block_placements(self, scope: str, block_name: str | None, safe_limit: int) -> dict:
+        patterns = [block_name] if block_name and block_name.strip() else []
+        collected = collect_placements(self.adapter, scope, patterns)
+        placements = sorted(collected["placements"], key=lambda item: (item.block_name.lower(), item.depth, item.key))
+        data = [
+            {
+                "handle": placement.handles[-1],
+                "block_name": placement.block_name,
+                "layer": placement.layer,
+                "effective_layer": placement.effective_layer,
+                "layout": placement.layout,
+                "position": list(placement.position),
+                "rotation": placement.rotation,
+                "mirrored": placement.mirrored,
+                "nested": placement.depth > 0,
+                "containers": list(placement.containers),
+                "path": placement.key,
+                "in_xref": placement.in_xref,
+            }
+            for placement in placements[:safe_limit]
+        ]
+        response: dict[str, Any] = {
+            "success": True,
+            "complete": bool(collected["complete"]),
+            "count": len(placements),
+            "truncated": len(placements) > safe_limit,
+            "data": data,
+        }
+        if collected["not_expanded"]:
+            response["not_expanded"] = collected["not_expanded"][:safe_limit]
+        if not collected["complete"]:
+            response["note"] = (
+                "The drawing has not been read to the end yet, so nothing is listed. "
+                "Call the tool again with the same arguments within a few minutes."
+            )
+        return response
 
     def list_block_references(
         self,
@@ -645,8 +1066,13 @@ class CadService:
         block_name: str | None,
         has_attributes: bool | None,
         limit: int,
+        include_nested: bool = False,
     ) -> dict:
         safe_limit = min(max(1, limit), self.settings.max_query_results)
+        if include_nested:
+            if has_attributes is not None:
+                raise ValidationError("has_attributes cannot be combined with include_nested.")
+            return self._list_block_placements(scope, block_name, safe_limit)
         refs = self.adapter.list_block_references(
             scope, block_name, has_attributes, safe_limit
         )
@@ -694,7 +1120,8 @@ class CadService:
             )
         if dry_run:
             return {"success": True, "dry_run": True, "planned": plan}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="update_block_attributes")
         if rejection:
             return rejection
         self._ensure_write()
@@ -709,9 +1136,11 @@ class CadService:
             for field in ("name", "insertion_point"):
                 if field not in item:
                     raise ValidationError(f"blocks[{index}] is missing '{field}'.")
+            check_block_name(item["name"], f"blocks[{index}].name")
         if dry_run:
             return {"success": True, "dry_run": True, "planned": blocks}
-        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm)
+        self._require_write_enabled()
+        rejection = require_permission(PermissionLevel.MODIFY, confirm=confirm, operation="insert_blocks")
         if rejection:
             return rejection
         self._ensure_write()

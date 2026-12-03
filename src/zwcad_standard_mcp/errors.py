@@ -26,6 +26,10 @@ class WriteDisabledError(ZWCADMCPError):
     code = "WRITE_DISABLED"
 
 
+class PathNotAllowedError(ZWCADMCPError):
+    code = "PATH_NOT_ALLOWED"
+
+
 class EntityNotFoundError(ZWCADMCPError):
     code = "ENTITY_NOT_FOUND"
 

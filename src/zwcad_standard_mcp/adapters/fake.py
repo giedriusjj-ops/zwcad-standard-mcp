@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import copy
 import itertools
+import re
 from pathlib import Path
 from typing import Any
 
+from zwcad_standard_mcp.areas import Outline
 from zwcad_standard_mcp.errors import EntityNotFoundError, ValidationError
+from zwcad_standard_mcp.geometry import outline_area, outline_length
 from zwcad_standard_mcp.models import (
     EntityCreateSpec,
     EntityQuerySpec,
     LayerSpec,
     PlotScopeRequest,
 )
+from zwcad_standard_mcp.placements import expand_placements, Definition, Reference, pattern_matcher, relevant_blocks
 
 
 from .base import CadAdapter
@@ -31,6 +35,8 @@ class FakeCadAdapter(CadAdapter):
             "active_layout": "Model",
         }
         self._documents = [self.document]
+        # Other open drawings, each held by its own fake adapter: name or full path -> adapter.
+        self.revisions: dict[str, "FakeCadAdapter"] = {}
         self.layers = {
             "0": {"name": "0", "color": 7, "linetype": "Continuous", "on": True, "locked": False, "frozen": False},
             "OUTLINE": {"name": "OUTLINE", "color": 7, "linetype": "Continuous", "on": True, "locked": False, "frozen": False},
@@ -62,7 +68,27 @@ class FakeCadAdapter(CadAdapter):
         self.block_definitions = [
             {"name": "A3_TITLE_BLOCK", "entity_count": 12, "is_layout": False, "is_xref": False},
         ]
+        # block name -> {nested block name: occurrences inside one instance}
+        self.nested_blocks: dict[str, dict[str, int]] = {}
+        # block name -> the block references drawn inside it, with positions. Optional:
+        # a container listed only in nested_blocks gets its children at the origin.
+        self.block_contents: dict[str, list[dict[str, Any]]] = {}
+        # Polylines that may be room or zone outlines: handle, layer, closed, vertices, bulges.
+        self.outlines: list[dict[str, Any]] = []
+        # Texts: handle, layer, kind (text or mtext), text, position.
+        self.labels: list[dict[str, Any]] = []
+        # Texts inside block definitions: block name -> the same records as labels.
+        self.block_texts: dict[str, list[dict[str, Any]]] = {}
+        # Lines, polylines, arcs and splines: handle, layer, type, length; per block for nested ones.
+        self.linear: list[dict[str, Any]] = []
+        self.block_linear: dict[str, list[dict[str, Any]]] = {}
+        self.units = 4
+        # Tables drawn by draw_table, and blocks that cannot be placed as a sample.
+        self.tables: list[dict[str, Any]] = []
+        self.uninsertable: set[str] = set()
         self.undo_depth = 0
+        # How often the tool wrapper asked to forget what was read.
+        self.readings_released = 0
 
     def _entity(self, handle: str) -> dict[str, Any]:
         try:
@@ -453,8 +479,602 @@ class FakeCadAdapter(CadAdapter):
             "results": results,
         }
 
-    def list_block_definitions(self, detail: bool) -> list[dict]:
-        return copy.deepcopy(self.block_definitions)
+    @staticmethod
+    def _name_matches(name: str, pattern: str | None) -> bool:
+        if not pattern:
+            return True
+        regex = "".join(".*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern.strip())
+        return re.fullmatch(regex, name, re.IGNORECASE | re.DOTALL) is not None
+
+    def list_block_definitions(
+        self,
+        detail: bool,
+        name_pattern: str | None = None,
+        include_anonymous: bool = False,
+        limit: int = 200,
+    ) -> dict:
+        matching = []
+        anonymous_skipped = 0
+        for block in self.block_definitions:
+            name = block["name"]
+            if not include_anonymous and name.startswith("*") and not block.get("is_layout"):
+                anonymous_skipped += 1
+                continue
+            if self._name_matches(name, name_pattern):
+                matching.append(copy.deepcopy(block))
+        return {
+            "blocks": matching[:limit],
+            "total_definitions": len(self.block_definitions),
+            "matching": len(matching),
+            "anonymous_skipped": anonymous_skipped,
+            "complete": True,
+        }
+
+    def _definition(self, name: str) -> dict[str, Any] | None:
+        for block in self.block_definitions:
+            if block["name"].lower() == name.lower():
+                return block
+        return None
+
+    def get_block_definition_info(self, name: str) -> dict | None:
+        block = self._definition(name)
+        return copy.deepcopy(block) if block else None
+
+    def rename_block(self, old_name: str, new_name: str) -> dict:
+        block = self._definition(old_name)
+        if block is None:
+            raise ValidationError(f"Block not found: {old_name}")
+        current = block["name"]
+        block["name"] = new_name
+        for entity in self.entities.values():
+            if entity.get("block_name") == current:
+                entity["block_name"] = new_name
+        self.nested_blocks = {
+            (new_name if parent == current else parent): {
+                (new_name if child == current else child): count for child, count in kids.items()
+            }
+            for parent, kids in self.nested_blocks.items()
+        }
+        self.block_contents = {
+            (new_name if parent == current else parent): [
+                {**child, "block_name": new_name} if child["block_name"] == current else child for child in kids
+            ]
+            for parent, kids in self.block_contents.items()
+        }
+        return {"success": True, "old_name": current, "new_name": new_name}
+
+    def _descendants(self, name: str) -> set[str]:
+        seen: set[str] = set()
+        pending = [name]
+        while pending:
+            current = pending.pop()
+            if current.lower() in seen:
+                continue
+            seen.add(current.lower())
+            pending.extend(self.nested_blocks.get(current, {}))
+        return seen
+
+    def plan_block_replacement(
+        self,
+        old_name: str,
+        new_name: str,
+        where: str,
+        scope: str,
+        layer: str | None,
+        handles: list[str] | None,
+        inside_blocks: list[str] | None,
+    ) -> dict:
+        wanted = old_name.lower()
+        direct: dict[str, Any] = {"handles": [], "by_layer": {}, "with_attributes": 0, "skipped": []}
+        nested: dict[str, Any] = {
+            "containers": {},
+            "instances": None,
+            "complete": True,
+            "excluded": {},
+            "definitions_scanned": 0,
+            "definitions_total": 0,
+        }
+        if where in ("direct", "all"):
+            if handles:
+                candidates = []
+                for handle in handles:
+                    entity = self.entities.get(handle)
+                    if entity is None:
+                        direct["skipped"].append({"handle": handle, "reason": "not found"})
+                    elif entity.get("block_name", "").lower() != wanted:
+                        direct["skipped"].append({"handle": handle, "reason": f"not a reference to '{old_name}'"})
+                    else:
+                        candidates.append(entity)
+            else:
+                if scope not in {"model", "paper", "all_layouts"}:
+                    raise ValidationError(f"Unsupported scope: {scope}")
+                candidates = [
+                    entity
+                    for entity in self.entities.values()
+                    if entity.get("block_name", "").lower() == wanted
+                    and not (scope == "model" and entity.get("layout") != "Model")
+                    and not (scope == "paper" and entity.get("layout") == "Model")
+                    and not (layer and entity["layer"].lower() != layer.lower())
+                ]
+            for entity in candidates:
+                direct["handles"].append(entity["handle"])
+                direct["by_layer"][entity["layer"]] = direct["by_layer"].get(entity["layer"], 0) + 1
+                direct["with_attributes"] += 1 if entity.get("has_attributes") else 0
+        if where in ("nested", "all"):
+            names = list(inside_blocks) if inside_blocks else [
+                block["name"] for block in self.block_definitions if not block["name"].startswith("*")
+            ]
+            nested["definitions_total"] = nested["definitions_scanned"] = len(names)
+            forbidden = self._descendants(new_name)
+            for name in names:
+                inside = sum(c for child, c in self.nested_blocks.get(name, {}).items() if child.lower() == wanted)
+                if not inside:
+                    continue
+                if name.lower() in forbidden:
+                    nested["excluded"][name] = (
+                        f"'{new_name}' is, or contains, this block; replacing here would make it contain itself"
+                    )
+                else:
+                    nested["containers"][name] = inside
+            counted = self.count_block_references("all_layouts", None, None, False, True)
+            nested["instances"] = {
+                name: counted["counts"].get(name, 0) + counted["nested"]["counts"].get(name, 0)
+                for name in nested["containers"]
+            }
+        return {"direct": direct, "nested": nested}
+
+    def replace_block_references(
+        self,
+        old_name: str,
+        new_name: str,
+        handles: list[str],
+        containers: list[str],
+    ) -> dict:
+        result: dict[str, Any] = {"direct_replaced": 0, "nested_replaced": {}, "failed": []}
+        for handle in handles:
+            entity = self.entities.get(handle)
+            if entity is None or entity.get("block_name", "").lower() != old_name.lower():
+                result["failed"].append({"handle": handle, "error": f"no longer a reference to '{old_name}'"})
+                continue
+            entity["block_name"] = new_name
+            result["direct_replaced"] += 1
+        for container in containers:
+            kids = self.nested_blocks.get(container, {})
+            moved = 0
+            for child in [c for c in kids if c.lower() == old_name.lower()]:
+                moved += kids.pop(child)
+            if moved:
+                kids[new_name] = kids.get(new_name, 0) + moved
+            for child in self.block_contents.get(container, []):
+                if child["block_name"].lower() == old_name.lower():
+                    child["block_name"] = new_name
+            result["nested_replaced"][container] = moved
+        return result
+
+    def _contents(self, container: str) -> list[dict[str, Any]]:
+        """Block references inside one definition; made up at the origin when only counts are known."""
+        if container in self.block_contents:
+            return self.block_contents[container]
+        return [
+            {"handle": f"{container}:{child}:{index}", "block_name": child, "layer": "0"}
+            for child, count in self.nested_blocks.get(container, {}).items()
+            for index in range(count)
+        ]
+
+    @staticmethod
+    def _reference(data: dict[str, Any], with_attributes: bool = False) -> Reference:
+        attributes = None
+        if with_attributes:
+            raw = data.get("attributes") or []
+            pairs = raw.items() if isinstance(raw, dict) else [(item["tag"], item["text"]) for item in raw]
+            attributes = tuple((str(tag).upper(), str(text)) for tag, text in pairs)
+
+        def triple(key: str, default: tuple[float, float, float]) -> tuple[float, float, float]:
+            value = list(data.get(key) or default) + [0.0, 0.0, 0.0]
+            return (float(value[0]), float(value[1]), float(value[2]))
+
+        return Reference(
+            handle=str(data["handle"]),
+            name=str(data.get("block_name") or "<unknown>"),
+            layer=str(data.get("layer", "0")),
+            insertion=triple("insertion_point", (0.0, 0.0, 0.0)),
+            scale=triple("scale", (1.0, 1.0, 1.0)),
+            rotation=float(data.get("rotation", 0.0)),
+            normal=triple("normal", (0.0, 0.0, 1.0)),
+            layout=str(data.get("layout", "Model")),
+            is_array=bool(data.get("is_array", False)),
+            attributes=attributes,
+        )
+
+    def set_reference_layers(self, changes: list[dict[str, Any]], layer: str, create_layer: bool = False) -> list[dict]:
+        def spelling(name: str) -> str | None:
+            return next((key for key in self.layers if key.lower() == name.lower()), None)
+
+        key = spelling(layer)
+        if key is None:
+            if not create_layer:
+                raise ValidationError(f"Layer not found: {layer}")
+            key = layer
+            self.layers[key] = {"name": layer, "color": 7, "linetype": "Continuous", "on": True, "locked": False, "frozen": False}
+        results = []
+        self.begin_undo()
+        try:
+            for change in changes:
+                handle, container = str(change["handle"]), change.get("container")
+                outcome: dict[str, Any] = {"handle": handle, "container": container}
+                if container:
+                    target = next((child for child in self._contents(container) if child["handle"] == handle), None)
+                else:
+                    target = self.entities.get(handle)
+                old = str((target or {}).get("layer", "0"))
+                if target is None or str(target.get("block_name", "")).lower() != str(change["block_name"]).lower():
+                    outcome.update(success=False, error=f"No reference of block {change['block_name']} with handle {handle}.")
+                elif self.layers.get(spelling(old) or "", {}).get("locked"):
+                    outcome.update(success=False, error=f"Layer {old} is locked.")
+                else:
+                    target["layer"] = self.layers[key]["name"]
+                    outcome.update(success=True, old_layer=old, new_layer=self.layers[key]["name"])
+                results.append(outcome)
+        finally:
+            self.end_undo()
+        return results
+
+    def list_outlines(self, layer: str) -> dict:
+        outlines, open_handles = [], []
+        for item in self.outlines:
+            if item["layer"].lower() != layer.lower():
+                continue
+            if not item.get("closed", True):
+                open_handles.append(item["handle"])
+                continue
+            vertices = tuple((float(x), float(y)) for x, y in item["vertices"])
+            bulges = tuple(float(value) for value in item.get("bulges") or [0.0] * len(vertices))
+            outlines.append(
+                Outline(
+                    handle=item["handle"],
+                    vertices=vertices,
+                    bulges=bulges,
+                    area=outline_area(vertices, bulges),
+                    length=outline_length(vertices, bulges),
+                    layer=item["layer"],
+                )
+            )
+        return {"outlines": outlines, "open": open_handles, "not_supported": {}}
+
+    @staticmethod
+    def _attribute_records(reference: dict[str, Any]) -> list[dict[str, Any]]:
+        """The stored attribute records of one block reference (changed in place when text is replaced)."""
+        raw = reference.get("attributes") or []
+        if isinstance(raw, dict):
+            raw = [{"tag": tag, "text": text, "handle": f"{reference['handle']}:{tag}"} for tag, text in raw.items()]
+            reference["attributes"] = raw
+        return [item for item in raw if not item.get("constant")]
+
+    def _text_records(self, where: str, inside_blocks: list[str] | None, scope: str) -> tuple[list[dict], dict[str, int]]:
+        """Every text record with where it lives: (records, placed copies per container)."""
+
+        def in_scope(layout: str) -> bool:
+            return scope == "all_layouts" or (layout == "Model") == (scope == "model")
+
+        records: list[dict] = []
+        instances: dict[str, int] = {}
+        if where in {"direct", "all"}:
+            for item in self.labels:
+                if in_scope(str(item.get("layout", "Model"))):
+                    records.append({"record": item, "kind": item.get("kind", "text"), "container": None, "tag": None, "layer": item["layer"], "position": item.get("position"), "in_xref": False, "layout": str(item.get("layout", "Model")), "owner": None})
+            for entity in self.entities.values():
+                if entity["entity_type"] != "block_reference" or not in_scope(str(entity.get("layout", "Model"))):
+                    continue
+                for item in self._attribute_records(entity):
+                    records.append({"record": item, "kind": "attribute", "container": None, "tag": str(item["tag"]).upper(), "layer": item.get("layer", entity.get("layer", "0")), "position": item.get("position") or entity.get("insertion_point"), "in_xref": False, "layout": str(entity.get("layout", "Model")), "owner": str(entity["handle"])})
+        if where in {"nested", "all"}:
+            wanted = pattern_matcher(inside_blocks) if inside_blocks else None
+            for container in sorted(set(self.block_texts) | set(self.block_contents) | set(self.nested_blocks)):
+                if wanted is not None and not wanted(container):
+                    continue
+                sources = self.block_placement_sources(scope, [container])
+                placed, _ = expand_placements(
+                    sources["top"], sources["definitions"], lambda name, container=container: name.lower() == container.lower()
+                )
+                if not placed:
+                    continue  # a block that is not placed shows no labels
+                in_xref = bool((self._definition(container) or {}).get("is_xref")) or any(item.in_xref for item in placed)
+                before = len(records)
+                for item in self.block_texts.get(container, []):
+                    records.append({"record": item, "kind": item.get("kind", "text"), "container": container, "tag": None, "layer": item["layer"], "position": item.get("position"), "in_xref": in_xref, "layout": None, "owner": None})
+                for child in self._contents(container):
+                    for item in self._attribute_records(child):
+                        records.append({"record": item, "kind": "attribute", "container": container, "tag": str(item["tag"]).upper(), "layer": item.get("layer", child.get("layer", "0")), "position": item.get("position") or child.get("insertion_point"), "in_xref": in_xref, "layout": None, "owner": str(child["handle"])})
+                if len(records) > before:
+                    instances[container] = len(placed)
+        return records, instances
+
+    def list_text_objects(
+        self, where: str, layer: str | None, inside_blocks: list[str] | None, scope: str
+    ) -> dict:
+        if where not in {"direct", "nested", "all"}:
+            raise ValidationError(f"Unsupported where: {where}")
+        if scope not in {"model", "paper", "all_layouts"}:
+            raise ValidationError(f"Unsupported scope: {scope}")
+        records, instances = self._text_records(where, inside_blocks, scope)
+        objects = []
+        for item in records:
+            if layer and str(item["layer"]).lower() != layer.lower():
+                continue
+            position = item["position"]
+            objects.append(
+                {
+                    "handle": str(item["record"]["handle"]),
+                    "kind": item["kind"],
+                    "raw": str(item["record"]["text"]),
+                    "layer": str(item["layer"]),
+                    "container": item["container"],
+                    "tag": item["tag"],
+                    "position": tuple(float(value) for value in position) if position else None,
+                    "in_xref": item["in_xref"],
+                    # Layout of a text placed directly; handle of the block reference an attribute belongs to.
+                    "layout": item["layout"],
+                    "owner": item["owner"],
+                }
+            )
+        used = {item["container"] for item in objects if item["container"]}
+        return {
+            "objects": objects,
+            "instances": {name: count for name, count in instances.items() if name in used},
+            "complete": True,
+        }
+
+    def set_text_values(self, changes: list[dict[str, Any]]) -> list[dict]:
+        records, _ = self._text_records("all", None, "all_layouts")
+        # Texts of blocks that are not placed can still be addressed by handle.
+        by_handle = {str(item["handle"]): {"record": item, "layer": item["layer"]} for items in self.block_texts.values() for item in items}
+        by_handle.update({str(item["record"]["handle"]): item for item in records})
+        results = []
+        self.begin_undo()
+        try:
+            for change in changes:
+                handle = str(change["handle"])
+                outcome: dict[str, Any] = {"handle": handle}
+                found = by_handle.get(handle)
+                layer_key = next((key for key in self.layers if found and key.lower() == str(found["layer"]).lower()), None)
+                if found is None:
+                    outcome.update(success=False, error=f"Entity handle not found: {handle}")
+                elif str(found["record"]["text"]) != change["old"]:
+                    outcome.update(success=False, error="The text changed since it was read; preview again.")
+                elif layer_key is not None and self.layers[layer_key].get("locked"):
+                    outcome.update(success=False, error=f"Layer {found['layer']} is locked.")
+                else:
+                    found["record"]["text"] = change["new"]
+                    outcome.update(success=True)
+                results.append(outcome)
+        finally:
+            self.end_undo()
+        return results
+
+    def block_extents(self, names: list[str]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for name in names:
+            block = self._definition(name) or {}
+            extents = block.get("extents")
+            result[name] = (
+                ((float(extents[0][0]), float(extents[0][1])), (float(extents[1][0]), float(extents[1][1])))
+                if extents
+                else None
+            )
+        return result
+
+    @staticmethod
+    def _sum_lengths(items: list[dict[str, Any]], matches: Any) -> tuple[dict, dict]:
+        layers: dict[str, dict[str, Any]] = {}
+        curves: dict[str, int] = {}
+        for item in items:
+            if matches is not None and not matches(item["layer"]):
+                continue
+            if item["type"] in {"spline", "ellipse", "mline", "helix"}:
+                curves[item["layer"]] = curves.get(item["layer"], 0) + 1
+                continue
+            entry = layers.setdefault(item["layer"], {"objects": 0, "length": 0.0})
+            entry["objects"] += 1
+            entry["length"] += float(item["length"])
+        return layers, curves
+
+    def measure_direct_lengths(self, layer_pattern: str | None) -> dict:
+        matches = pattern_matcher([layer_pattern]) if layer_pattern else None
+        layers, curves = self._sum_lengths(self.linear, matches)
+        return {"layers": layers, "curves": curves, "complete": True}
+
+    def definition_lengths(self, scope: str) -> dict:
+        definitions = {}
+        for name, items in self.block_linear.items():
+            layers, curves = self._sum_lengths(items, None)
+            definitions[name] = {"layers": layers, "curves": curves}
+        return {"definitions": definitions, "complete": True}
+
+    def draw_table(
+        self,
+        insertion: list[float],
+        rows: list[list[str]],
+        layer: str,
+        text_height: float,
+        column_widths: list[float],
+        row_height: float,
+        symbols: list[str | None] | None = None,
+    ) -> dict:
+        key = next((name for name in self.layers if name.lower() == layer.lower()), None)
+        if key is None:
+            key = layer
+            self.layers[key] = {"name": layer, "color": 7, "linetype": "Continuous", "on": True, "locked": False, "frozen": False}
+        x, y, z = (float(value) for value in insertion)
+        symbol_handles: list[str] = []
+        failed: list[dict[str, str]] = []
+        self.begin_undo()
+        try:
+            handle = str(next(self._handles))
+            for index, name in enumerate(symbols or []):
+                if not name:
+                    continue
+                if name in self.uninsertable:
+                    failed.append({"block_name": name, "error": "The block cannot be placed."})
+                    continue
+                sample = str(next(self._handles))
+                self.entities[sample] = {
+                    "handle": sample,
+                    "object_name": "AcDbBlockReference",
+                    "entity_type": "block_reference",
+                    "layer": self.layers[key]["name"],
+                    "layout": "Model",
+                    "block_name": name,
+                    "has_attributes": False,
+                    "insertion_point": [x + column_widths[0] / 2, y - row_height * (index + 0.5), z],
+                }
+                symbol_handles.append(sample)
+            self.tables.append(
+                {
+                    "handle": handle,
+                    "insertion": (x, y, z),
+                    "rows": [list(row) for row in rows],
+                    "layer": self.layers[key]["name"],
+                    "text_height": text_height,
+                    "column_widths": list(column_widths),
+                    "row_height": row_height,
+                    "symbols": list(symbols) if symbols else None,
+                }
+            )
+        finally:
+            self.end_undo()
+        return {
+            "handle": handle,
+            "symbol_handles": symbol_handles,
+            "symbols_failed": failed,
+            "width": float(sum(column_widths)),
+            "height": float(row_height * len(rows)),
+        }
+
+    def drawing_units(self) -> int:
+        return int(self.units)
+
+    def release_readings(self) -> None:
+        self.readings_released += 1
+
+    def _open_drawing(self, document: str) -> "FakeCadAdapter":
+        """The adapter that holds the open drawing called ``document`` (full path, or name)."""
+
+        def same(left: str, right: str) -> bool:
+            return left.replace("\\", "/").lower() == right.replace("\\", "/").lower()
+
+        holders = [self, *self.revisions.values()]
+        for field in ("full_name", "name"):
+            found = [holder for holder in holders if same(str(holder.document.get(field, "")), document)]
+            if len(found) == 1:
+                return found[0]
+        raise ValidationError(f"Document is not open, or its name is not unique: {document}")
+
+    def block_placement_sources(
+        self, scope: str, name_patterns: list[str], with_attributes: bool = False, document: str | None = None
+    ) -> dict:
+        if document is not None:
+            holder = self._open_drawing(document)
+            if holder is not self:
+                return holder.block_placement_sources(scope, name_patterns, with_attributes)
+        if scope not in {"model", "paper", "all_layouts"}:
+            raise ValidationError(f"Unsupported scope: {scope}")
+        containers = sorted(set(self.nested_blocks) | set(self.block_contents))
+        children = {name: [child["block_name"] for child in self._contents(name)] for name in containers}
+        if name_patterns:
+            relevant = {name.lower() for name in relevant_blocks(children, pattern_matcher(name_patterns))}
+            matcher = pattern_matcher(name_patterns)
+
+            def needed(name: str) -> bool:
+                return name.lower() in relevant or matcher(name)
+        else:
+
+            def needed(name: str) -> bool:
+                return True
+
+        top = []
+        for entity in self.entities.values():
+            if entity["entity_type"] != "block_reference":
+                continue
+            if scope == "model" and entity.get("layout") != "Model":
+                continue
+            if scope == "paper" and entity.get("layout") == "Model":
+                continue
+            reference = self._reference(entity, with_attributes)
+            if needed(reference.name):
+                top.append(reference)
+        definitions = {}
+        defined = [str(block["name"]) for block in self.block_definitions if not block.get("is_layout")]
+        known = {name.lower(): name for name in [*defined, *containers]}
+        for name in sorted(known.values()):
+            if not needed(name):
+                continue
+            block = self._definition(name) or {}
+            origin = list(block.get("origin") or (0.0, 0.0, 0.0))
+            definitions[name] = Definition(
+                name=name,
+                origin=(float(origin[0]), float(origin[1]), float(origin[2])),
+                is_xref=bool(block.get("is_xref", False)),
+                references=tuple(
+                    self._reference(child, with_attributes)
+                    for child in (self._contents(name) if name in containers else [])
+                    if needed(child["block_name"])
+                ),
+            )
+        return {"top": top, "definitions": definitions, "complete": True, "definitions_scanned": len(containers)}
+
+    def _top_level_block_counts(
+        self, scope: str, layer: str | None
+    ) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+        if scope not in {"model", "paper", "all_layouts"}:
+            raise ValidationError(f"Unsupported scope: {scope}")
+        counts: dict[str, int] = {}
+        layers: dict[str, dict[str, int]] = {}
+        for entity in self.entities.values():
+            if entity["entity_type"] != "block_reference":
+                continue
+            if scope == "model" and entity.get("layout") != "Model":
+                continue
+            if scope == "paper" and entity.get("layout") == "Model":
+                continue
+            if layer and entity["layer"].lower() != layer.lower():
+                continue
+            name = entity.get("block_name") or "<unknown>"
+            counts[name] = counts.get(name, 0) + 1
+            by = layers.setdefault(name, {})
+            by[entity["layer"]] = by.get(entity["layer"], 0) + 1
+        return counts, layers
+
+    def count_block_references(
+        self,
+        scope: str,
+        name_pattern: str | None,
+        layer: str | None,
+        by_layer: bool,
+        include_nested: bool,
+    ) -> dict:
+        all_counts, all_layers = self._top_level_block_counts(scope, layer)
+        counts = {n: c for n, c in all_counts.items() if self._name_matches(n, name_pattern)}
+        result: dict[str, Any] = {"counts": counts, "complete": True}
+        if by_layer:
+            result["layers"] = {n: all_layers[n] for n in counts}
+        if include_nested:
+            nested: dict[str, int] = {}
+
+            def expand(name: str, times: int, trail: frozenset[str]) -> None:
+                if name in trail:
+                    return
+                for child, per_instance in self.nested_blocks.get(name, {}).items():
+                    nested[child] = nested.get(child, 0) + times * per_instance
+                    expand(child, times * per_instance, trail | {name})
+
+            for name, found in all_counts.items():
+                expand(name, found, frozenset())
+            result["nested"] = {
+                "counts": {n: c for n, c in nested.items() if self._name_matches(n, name_pattern)},
+                "complete": True,
+                "definitions_scanned": len(self.nested_blocks),
+            }
+        return result
 
     def list_block_references(self, scope: str, block_name: str | None, has_attributes: bool | None, limit: int) -> list[dict]:
         query = EntityQuerySpec(scope=scope, entity_type="block_reference", block_name=block_name, limit=limit)

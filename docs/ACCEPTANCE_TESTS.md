@@ -1,38 +1,41 @@
-# 实机验收用例
+# Acceptance test cases on a real machine
 
-## A. 环境与连接
+## A. Environment and connection
 
-1. ZWCAD 未启动：`diagnose_cad` 返回 `CAD_CONNECTION_ERROR`。
-2. ZWCAD 已启动但未打开 DWG：返回 `NO_ACTIVE_DOCUMENT`。
-3. 使用不同版本 ProgID：通过环境变量切换并连接。
-4. CAD 关闭重开：下一次调用能重新连接。
-5. 多文档打开：`list_documents` 与 `activate_document` 正确。
+1. ZWCAD not started: `diagnose_cad` returns `CAD_CONNECTION_ERROR`.
+2. ZWCAD started but no DWG open: returns `NO_ACTIVE_DOCUMENT`.
+3. A version with a different ProgID: switch through the environment variable and connect.
+4. CAD closed and reopened: the next call reconnects.
+5. Several documents open: `list_documents` and `activate_document` are correct.
 
-## B. 安全策略
+## B. Safety policy
 
-1. 默认 `ALLOW_WRITE=false` 时，所有写工具拒绝执行。
-2. 所有写工具默认 `dry_run=true`。
-3. `delete_entities` 缺少 `confirm=true` 时拒绝。
-4. `save_document` 缺少 `confirm=true` 时拒绝。
-5. 只读文档允许扫描但禁止修改。
-6. 超过批量上限时返回 `BATCH_LIMIT_EXCEEDED`。
+1. With the default `ZWCAD_MCP_ALLOW_WRITE=false`, every tool that modifies or saves a drawing refuses to execute.
+2. Every write tool that has a `dry_run` parameter defaults to `dry_run=true`. (`save_document` has none; it is gated by `confirm` and `file_path`.)
+3. `delete_entities` is refused without both `confirm=true` and `second_confirm=true`.
+4. `save_document` is refused without `confirm=true`.
+5. A read-only document can be read and queried but not modified.
+6. Exceeding the batch limit returns `BATCH_LIMIT_EXCEEDED`.
+7. When `ZWCAD_MCP_ALLOWED_DIRS` is not configured, every tool that takes a path returns `PATH_NOT_ALLOWED`.
+8. A path outside the allowlist (including UNC paths, `..` escapes, and symbolic links pointing outside) returns `PATH_NOT_ALLOWED`.
+9. `open_document` is refused without `confirm=true`.
 
-## C. 图层与对象
+## C. Layers and objects
 
-1. 列出图层及颜色、线型、锁定和冻结状态。
-2. 创建新图层。
-3. 更新已有图层。
-4. 读取用户预选对象。
-5. 按类型和图层查询对象。
-6. 批量读取句柄详情。
-7. 批量改图层、颜色 ByLayer、线型 ByLayer。
-8. 移动、复制、旋转、缩放和镜像。
-9. 批量修改后一次 Undo 能撤回。
-10. 删除对象先预览再确认。
+1. List layers with their color, linetype, locked and frozen state.
+2. Create a new layer.
+3. Update an existing layer.
+4. Read the objects the user preselected.
+5. Query objects by type and layer.
+6. Read details for a batch of handles.
+7. Change the layer, and set color and linetype to ByLayer, in bulk.
+8. Move, copy, rotate, scale and mirror.
+9. After a bulk modification, a single Undo reverts it.
+10. Deleting objects previews first, then confirms.
 
-## D. 绘图
+## D. Drawing
 
-逐一验证：
+Verify each one:
 
 - line
 - circle
@@ -46,42 +49,64 @@
 - dimension_radial
 - dimension_diametric
 
-每个结果都应返回可再次查询的句柄。
+Every result should return a handle that can be queried again.
 
-## E. 布局与出图
+## E. Layouts and plotting
 
-1. 列出 Model 和所有 Paper Layout。
-2. 正确激活指定布局。
-3. 使用企业 PC3 配置输出单个 PDF。
-4. 批量输出多个布局，文件命名正确。
-5. 某个布局出图失败时，其他布局继续并返回逐项结果。
-6. 批量完成后恢复原活动布局。
+1. List Model and all paper layouts.
+2. Activate the specified layout correctly.
+3. Plot a single PDF using the company's PC3 configuration.
+4. Plot several layouts in one batch, with correct file names.
+5. When one layout fails to plot, the other layouts continue and a per-item result is returned.
+6. After the batch finishes, the originally active layout is restored.
 
-## F. 图块和标题栏
+## F. Blocks and title blocks
 
-1. 列出块定义。
-2. 跨布局查找带属性的块引用。
-3. 正确返回 EffectiveName（动态块需专项验证）。
-4. 读取属性 TAG 和文本。
-5. dry_run 预览新旧值。
-6. 修改存在的 TAG 并重新读取验证。
-7. 不存在的 TAG 出现在 `unmatched_tags`。
-8. 多个标题栏块批量修改。
-9. 常量属性、XREF 内属性和嵌套块不误改。
+1. List block definitions.
+2. Find block references with attributes across layouts.
+3. Return EffectiveName correctly (dynamic blocks need dedicated verification).
+4. Read attribute TAGs and text.
+5. The dry_run preview shows old and new values.
+6. Modify an existing TAG, then read it again to verify.
+7. A TAG that does not exist appears in `unmatched_tags`.
+8. Modify several title blocks in one batch.
+9. Constant attributes, attributes inside XREFs and nested blocks are not modified by mistake.
+10. `count_block_references` matches a manual count (for example ZWCAD's BCOUNT) for references placed directly in the drawing.
+11. `count_block_references(include_nested=true)`: for a block that is known to sit inside another block, `nested_count` equals the occurrences per container multiplied by the number of containers.
+12. On a large drawing a nested count returns `nested_complete=false` first and completes when the same call is repeated.
+13. `rename_block`: the preview changes nothing; after execution the old name is gone and the new name has the same direct and nested counts.
+14. `replace_block_references` with `where="direct"` and a `layer`: only references on that layer change; position, rotation and layer stay the same; counts move from the old block to the new one by exactly the previewed number.
+15. `replace_block_references` with `where="nested"`: `symbols_affected` in the preview equals the change in `nested_count` after execution.
+16. Both tools refuse to run without `confirm=true`, and without `ZWCAD_MCP_ALLOW_WRITE=true`. One undo in ZWCAD reverts one run.
 
-## G. 大图纸性能
+## G. Lighting tools
 
-至少选取：
+Each case has a script in `tests/live/` that runs it on throwaway copies and prints `MATCH`.
 
-- 1,000 实体图纸
-- 10,000 实体图纸
-- 100,000 实体图纸
+1. Positions (`live_placements.py`): the position of every nested luminaire equals its position in a copy of the drawing where all blocks were exploded, one to one, within 0.01 units.
+2. Counts (`live_counts.py`): totals with `include_nested=true` are the same through both counting paths, and the same as before the lighting tools were added.
+3. Areas, rooms, lengths (`live_areas.py`): `measure_areas` equals ZWCAD's own area for each outline, including one with an arc side; per-outline counts plus `unassigned` equal the total and equal a count made in the exploded copy; `measure_lengths` equals the sum of ZWCAD's own lengths.
+4. Schedule (`live_schedule.py`): the written `.xlsx` and `.csv` are read back and equal `count_block_references` row by row; Excel opens the workbook with the same cells.
+5. Rules (`live_rules.py`): planted violations (wrong, off and frozen layers, doubles, resized, stretched, mirrored) are reported exactly; after `fix_block_layers` only the symbol on a locked layer is left, and no total changed.
+6. Text (`live_text.py`): planted labels of every kind are found exactly; a swap of two codes in one call exchanges the counts and keeps the formatting codes; a label whose formatting interrupts the code is skipped and reported.
+7. Legend (`live_legend.py`): the table's cells read back equal the count; counting with `exclude_layers` gives the totals from before the legend was drawn.
+8. Comparison (`live_compare.py`): a second copy with three luminaires added, two deleted, one moved and one room block moved is reported exactly; both drawings and both files are unmodified, and the drawing that was active is active again.
+9. Fresh reads (`live_fresh.py`): after a symbol is moved and put on another layer, an outline stretched, a text changed, and a line, a circle and a line inside a block lengthened by hand (nothing added or removed), every tool's next answer shows the edit. The same script checks that a line, a circle, an old-style 2D polyline and a 3D polyline on one layer add up to ZWCAD's own lengths, and that a label inside a block with its own base point names the zone ZWCAD shows it in.
+10. Still to do by hand: after one run of `fix_block_layers`, `replace_text` or `draw_block_legend`, one undo in ZWCAD reverts that run.
 
-记录：
+## H. Large-drawing performance
 
-- audit_drawing 耗时
-- query_entities 耗时
-- 批量读取 200 个句柄耗时
-- COM 内存和稳定性
+Choose at least:
 
-根据结果决定是否增加 SelectionSet 过滤、分页游标和缓存。
+- a drawing with 1,000 entities
+- a drawing with 10,000 entities
+- a drawing with 100,000 entities
+
+Record:
+
+- time taken by audit_drawing
+- time taken by query_entities
+- time taken to read 200 handles in one batch
+- COM memory use and stability
+
+Use the results to decide whether to add SelectionSet filtering, paging cursors and caching.

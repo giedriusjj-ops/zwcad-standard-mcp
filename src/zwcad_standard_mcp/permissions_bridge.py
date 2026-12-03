@@ -23,11 +23,18 @@ def require_permission(
     confirm: bool = False,
     second_confirm: bool = False,
     file_path: str | None = None,
+    operation: str | None = None,
 ) -> dict[str, Any] | None:
     """Runtime, per-call permission gate.
 
     Returns a rejection dict when the operation is not allowed, else ``None``.
 
+    The ``confirm`` flags are supplied by the calling model, so they are a
+    guard against accidents, not a security boundary. The boundaries are the
+    server-side write switch (``ZWCAD_MCP_ALLOW_WRITE``) and the folder
+    allowlist (``ZWCAD_MCP_ALLOWED_DIRS``), both enforced in ``CadService``.
+
+    - OPEN:   allowed only when ``confirm`` is True.
     - MODIFY: allowed only when ``confirm`` is True.
     - DELETE: allowed only when ``confirm`` and ``second_confirm`` are True.
     - SAVE:   allowed only when ``file_path`` is provided and ``confirm`` is True.
@@ -54,12 +61,12 @@ def require_permission(
             }
         else:
             rejection = None
-    else:  # MODIFY (READ never calls this helper)
+    else:  # OPEN / MODIFY (READ never calls this helper)
         base = _manager.check(level, confirmed=confirm)
         rejection = None if base["allowed"] else base
 
     record(
-        operation=level.value,
+        operation=operation or level.value,
         permission=level.value,
         result="allowed" if rejection is None else "denied",
     )
